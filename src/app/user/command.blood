@@ -1,0 +1,87 @@
+namespace http_cqrs.app.user
+
+@derive(Copy, Eq, Show)
+pub enum User.AlreadyExists {
+    DuplicateId
+    DuplicateEmail
+}
+
+@derive(Eq, Show)
+pub struct Storage.Error {
+    pub message: str
+}
+
+pub service Storage {
+    fn create(user: User) fails { User.AlreadyExists, Storage.Error }
+    fn exists(user_id: str) -> bool fails { Storage.Error }
+}
+
+pub fn create(
+    sub: str,
+    draft: User.Draft,
+) -> User needs { Storage, http_cqrs.app.Clock } fails { User.Invalid, User.AlreadyExists, Storage.Error } {
+    let now = http_cqrs.app.Clock.now_rfc3339()
+    let user = User.new(sub, draft, now)?
+    Storage.create(user)?
+    user
+}
+
+pub layer Storage.Memory: Storage {
+    let store: Mutex<Vec<User>> = Mutex.new([])
+
+    fn create(user: User) fails { User.AlreadyExists, Storage.Error } {
+        store.with { mut users =>
+            for existing in users {
+                if existing.id == user.id {
+                    fail .DuplicateId
+                }
+                if existing.email == user.email {
+                    fail .DuplicateEmail
+                }
+            }
+            users.push(user.clone())
+        }
+    }
+
+    fn exists(user_id: str) -> bool fails { Storage.Error } {
+        store.with { mut users =>
+            for existing in users {
+                if existing.id == user_id {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+test "user.create persists valid user and rejects duplicate sub or email" {
+    provide {
+        Storage.Memory,
+        http_cqrs.app.Clock.Fixed("2026-01-01T00:00:00Z"),
+    } {
+        let alice = create("sub-alice", User.Draft { name: "Alice", email: "alice@example.com" })?
+        assert alice.id == "sub-alice"
+        assert alice.created_at == "2026-01-01T00:00:00Z"
+        assert Storage.exists("sub-alice")?
+        assert !Storage.exists("sub-nobody")?
+
+        let dup_id = try {
+            let _ = create("sub-alice", User.Draft { name: "Alice 2", email: "alice2@example.com" })?
+            "ok"
+        } catch {
+            User.AlreadyExists.DuplicateId => "dup_id"
+            _ => ?
+        }
+        assert dup_id == "dup_id"
+
+        let dup_email = try {
+            let _ = create("sub-bob", User.Draft { name: "Bob", email: "alice@example.com" })?
+            "ok"
+        } catch {
+            User.AlreadyExists.DuplicateEmail => "dup_email"
+            _ => ?
+        }
+        assert dup_email == "dup_email"
+    }
+}

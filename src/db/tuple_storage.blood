@@ -1,0 +1,167 @@
+namespace http_cqrs.db
+
+@derive(sql.Row)
+priv struct ObjectIdRow {
+    object_id: str
+}
+
+priv fn placeholders(count: u64) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count {
+        parts.push("?")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn tx_exec(tx: sql.Tx, query: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let out = sql.Db.run(.In(tx.id()), .Exec, query, params, 0)?
+    match out {
+        .Exec(n) => n
+        _ => 0
+    }
+}
+
+pub layer Tuples: http_cqrs.authz.TupleStorage needs { sql.Db } {
+    fn has_relation(key: http_cqrs.authz.Tuple.Key) -> bool fails { http_cqrs.authz.TupleStorage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(key.object_type.to_str()),
+            .Text(key.object_id.clone()),
+            .Text(key.relation.to_str()),
+            .Text(key.user_id.clone()),
+        ]
+        let row = sql.query_opt<PresentRow>(
+            "SELECT 1 AS present FROM relation_tuples WHERE object_type = ? AND object_id = ? AND relation = ? AND user_id = ? LIMIT 1",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.authz.TupleStorage.Error { message: "$e" }
+        }
+        row.is_some()
+    }
+
+    fn list_object_ids_by_user(
+        object_type: http_cqrs.authz.ObjectType,
+        user_id: str,
+        relations: Vec<http_cqrs.authz.Relation>,
+    ) -> Vec<str> fails { http_cqrs.authz.TupleStorage.Error } {
+        if relations.is_empty() {
+            return []
+        }
+        let ph = placeholders(relations.len())
+        let query = "SELECT DISTINCT object_id FROM relation_tuples WHERE object_type = ? AND user_id = ? AND relation IN ($ph)"
+        let params: Vec<sql.Val> = [
+            .Text(object_type.to_str()),
+            .Text(user_id.clone()),
+        ]
+        for rel in relations {
+            params.push(.Text(rel.to_str()))
+        }
+        let rows = sql.query_as<ObjectIdRow>(query, params.view_of()) catch {
+            e => fail http_cqrs.authz.TupleStorage.Error { message: "$e" }
+        }
+        [r.object_id.clone() for r in rows]
+    }
+
+    fn insert(
+        tuple: http_cqrs.authz.Tuple,
+    ) fails { http_cqrs.authz.Tuple.AlreadyExists, http_cqrs.authz.TupleStorage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(tuple.id.clone()),
+            .Text(tuple.object_type.to_str()),
+            .Text(tuple.object_id.clone()),
+            .Text(tuple.relation.to_str()),
+            .Text(tuple.user_id.clone()),
+            .Text(tuple.created_at.clone()),
+        ]
+        let _ = sql.exec(
+            "INSERT INTO relation_tuples (id, object_type, object_id, relation, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        ) catch {
+            sql.Error.UniqueViolation => fail http_cqrs.authz.Tuple.AlreadyExists {}
+            e => fail http_cqrs.authz.TupleStorage.Error { message: "$e" }
+        }
+    }
+
+    fn delete(
+        key: http_cqrs.authz.Tuple.Key,
+    ) fails { http_cqrs.authz.Tuple.NotFound, http_cqrs.authz.TupleStorage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(key.object_type.to_str()),
+            .Text(key.object_id.clone()),
+            .Text(key.relation.to_str()),
+            .Text(key.user_id.clone()),
+        ]
+        let affected = sql.exec(
+            "DELETE FROM relation_tuples WHERE object_type = ? AND object_id = ? AND relation = ? AND user_id = ?",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.authz.TupleStorage.Error { message: "$e" }
+        }
+        if affected == 0 {
+            fail http_cqrs.authz.Tuple.NotFound {}
+        }
+    }
+
+    fn transfer_ownership(
+        req: http_cqrs.authz.TupleStorage.Transfer,
+    ) fails { http_cqrs.authz.Tuple.NotFound, http_cqrs.authz.TupleStorage.Error } {
+        sql.tx_write { mut tx =>
+            let del_owner_params: Vec<sql.Val> = [
+                .Text(req.object_type.to_str()),
+                .Text(req.object_id.clone()),
+                .Text(http_cqrs.authz.Relation.Owner.to_str()),
+                .Text(req.from_user_id.clone()),
+            ]
+            let deleted = tx_exec(
+                tx,
+                "DELETE FROM relation_tuples WHERE object_type = ? AND object_id = ? AND relation = ? AND user_id = ?",
+                del_owner_params.view_of(),
+            )?
+            if deleted == 0 {
+                fail http_cqrs.authz.Tuple.NotFound {}
+            }
+
+            let del_editor_params: Vec<sql.Val> = [
+                .Text(req.object_type.to_str()),
+                .Text(req.object_id.clone()),
+                .Text(http_cqrs.authz.Relation.Editor.to_str()),
+                .Text(req.to_user_id.clone()),
+            ]
+            let _ = tx_exec(
+                tx,
+                "DELETE FROM relation_tuples WHERE object_type = ? AND object_id = ? AND relation = ? AND user_id = ?",
+                del_editor_params.view_of(),
+            )?
+
+            let new_owner_params: Vec<sql.Val> = [
+                .Text(req.new_owner_tuple_id.clone()),
+                .Text(req.object_type.to_str()),
+                .Text(req.object_id.clone()),
+                .Text(http_cqrs.authz.Relation.Owner.to_str()),
+                .Text(req.to_user_id.clone()),
+                .Text(req.now.clone()),
+            ]
+            let _ = tx_exec(
+                tx,
+                "INSERT INTO relation_tuples (id, object_type, object_id, relation, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                new_owner_params.view_of(),
+            )?
+
+            let demoted_params: Vec<sql.Val> = [
+                .Text(req.demoted_editor_tuple_id.clone()),
+                .Text(req.object_type.to_str()),
+                .Text(req.object_id.clone()),
+                .Text(http_cqrs.authz.Relation.Editor.to_str()),
+                .Text(req.from_user_id.clone()),
+                .Text(req.now.clone()),
+            ]
+            let _ = tx_exec(
+                tx,
+                "INSERT OR IGNORE INTO relation_tuples (id, object_type, object_id, relation, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                demoted_params.view_of(),
+            )?
+        } catch {
+            http_cqrs.authz.Tuple.NotFound {} => fail http_cqrs.authz.Tuple.NotFound {}
+            e => fail http_cqrs.authz.TupleStorage.Error { message: "$e" }
+        }
+    }
+}

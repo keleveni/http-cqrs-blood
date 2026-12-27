@@ -1,0 +1,154 @@
+namespace http_cqrs
+
+priv fn expect_status<T>(res: Result<T, http.ClientError>, want: u16) -> bool {
+    match res {
+        .Err(http.ClientError.Response { status, .. }) => status == want
+        _ => false
+    }
+}
+
+test "socketless HTTP roundtrip: healthz, users, recipes, rebac, sharing, transfer, pagination" {
+    provide {
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        http_cqrs.db.Users,
+        http_cqrs.db.Recipes,
+        http_cqrs.db.Tuples,
+        http_cqrs.app.Clock.Fixed("2026-01-01T00:00:00Z"),
+        http_cqrs.app.IdGen.Sequential("id"),
+        Api.Live,
+        Api.Http.App,
+        http.Call.Loopback,
+    } {
+        http_cqrs.db.migrate()?
+        let client = Api.Http.Client { base: "http://local" }
+
+        // 1. Health check (no header required)
+        let h = client.health()?
+        assert h.status == "ok"
+
+        // 2. Missing X-User-Id -> 401
+        let unauth = try client.create_user(
+            .None,
+            http_cqrs.app.user.CreateRequest { name: "Anon", email: "anon@example.com" },
+        )
+        assert expect_status(unauth, 401)
+
+        // 3. Create users -> 201; duplicate -> 409
+        let alice = client.create_user(
+            .Some("alice"),
+            http_cqrs.app.user.CreateRequest { name: "Alice", email: "alice@example.com" },
+        )?
+        assert alice.id == "alice"
+
+        let bob = client.create_user(
+            .Some("bob"),
+            http_cqrs.app.user.CreateRequest { name: "Bob", email: "bob@example.com" },
+        )?
+        assert bob.id == "bob"
+
+        let dup = try client.create_user(
+            .Some("charlie"),
+            http_cqrs.app.user.CreateRequest { name: "Charlie", email: "alice@example.com" },
+        )
+        assert expect_status(dup, 409)
+
+        // 4. Create private recipe -> 201
+        let r = client.create_recipe(
+            .Some("alice"),
+            http_cqrs.app.recipe.CreateRequest {
+                title: "Soba",
+                description: "Buckwheat noodles",
+                visibility: "private",
+            },
+        )?
+        assert r.title == "Soba"
+        assert r.visibility == "private"
+
+        // 5. Alice gets 200; Bob gets 404 for private recipe
+        let got_alice = client.get_recipe(.Some("alice"), r.id)?
+        assert got_alice.author_name == "Alice"
+
+        let got_bob_before = try client.get_recipe(.Some("bob"), r.id)
+        assert expect_status(got_bob_before, 404)
+
+        // 6. Share with Bob -> 204; duplicate share -> 409
+        client.share_recipe(
+            .Some("alice"),
+            r.id,
+            http_cqrs.app.recipe.ShareRequest { target_user_id: "bob" },
+        )?
+        let dup_share = try client.share_recipe(
+            .Some("alice"),
+            r.id,
+            http_cqrs.app.recipe.ShareRequest { target_user_id: "bob" },
+        )
+        assert expect_status(dup_share, 409)
+
+        // 7. Bob (editor) can read and update, but cannot change visibility (403)
+        let got_bob = client.get_recipe(.Some("bob"), r.id)?
+        assert got_bob.id == r.id
+
+        let updated = client.update_recipe(
+            .Some("bob"),
+            r.id,
+            http_cqrs.app.recipe.UpdateRequest { title: "Zaru Soba", description: "Chilled" },
+        )?
+        assert updated.title == "Zaru Soba"
+
+        let bob_vis = try client.change_visibility(
+            .Some("bob"),
+            r.id,
+            http_cqrs.app.recipe.ChangeVisibilityRequest { visibility: "public" },
+        )
+        assert expect_status(bob_vis, 403)
+
+        // 8. Owner changes visibility -> 200; unshare -> 204; transfer -> 204
+        let pub_r = client.change_visibility(
+            .Some("alice"),
+            r.id,
+            http_cqrs.app.recipe.ChangeVisibilityRequest { visibility: "public" },
+        )?
+        assert pub_r.visibility == "public"
+
+        client.unshare_recipe(.Some("alice"), r.id, "bob")?
+
+        client.transfer_ownership(
+            .Some("alice"),
+            r.id,
+            http_cqrs.app.recipe.TransferRequest { target_user_id: "bob" },
+        )?
+
+        // Former owner Alice can no longer change visibility (403), new owner Bob can (200)
+        let alice_vis = try client.change_visibility(
+            .Some("alice"),
+            r.id,
+            http_cqrs.app.recipe.ChangeVisibilityRequest { visibility: "private" },
+        )
+        assert expect_status(alice_vis, 403)
+
+        let bob_vis_after = client.change_visibility(
+            .Some("bob"),
+            r.id,
+            http_cqrs.app.recipe.ChangeVisibilityRequest { visibility: "private" },
+        )?
+        assert bob_vis_after.visibility == "private"
+
+        // 9. List recipes with pagination
+        let _r2 = client.create_recipe(
+            .Some("bob"),
+            http_cqrs.app.recipe.CreateRequest {
+                title: "Udon",
+                description: "Thick wheat noodles",
+                visibility: "public",
+            },
+        )?
+        let page1 = client.list_recipes(.Some("bob"), .Some(1), .None)?
+        assert page1.items.len() == 1
+        assert page1.next_page_token.is_some()
+
+        let page2 = client.list_recipes(.Some("bob"), .Some(1), page1.next_page_token)?
+        assert page2.items.len() == 1
+        assert page2.next_page_token.is_none()
+    }
+}

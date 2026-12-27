@@ -1,0 +1,147 @@
+namespace http_cqrs.db
+
+priv layer SteppingClock: http_cqrs.app.Clock {
+    let seq: Mutex<u64> = Mutex.new(0)
+
+    fn now_rfc3339() -> str {
+        seq.with { mut n =>
+            n += 1
+            if n < 10 {
+                "2026-01-01T00:00:0${n}Z"
+            } else {
+                "2026-01-01T00:00:${n}Z"
+            }
+        }
+    }
+}
+
+test "sqlite integration: commands, rebac visibility, transfer, and health ping" {
+    provide {
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        Users,
+        Recipes,
+        Tuples,
+        http_cqrs.app.Clock.Fixed("2026-01-01T00:00:00Z"),
+        http_cqrs.app.IdGen.Sequential("rec"),
+    } {
+        migrate()?
+        assert ping()
+
+        let _alice = http_cqrs.app.user.create(
+            "alice",
+            http_cqrs.app.user.User.Draft { name: "Alice", email: "alice@example.com" },
+        )?
+        let _bob = http_cqrs.app.user.create(
+            "bob",
+            http_cqrs.app.user.User.Draft { name: "Bob", email: "bob@example.com" },
+        )?
+
+        // Duplicate email rejected with DuplicateEmail
+        let dup = try {
+            let _ = http_cqrs.app.user.create(
+                "charlie",
+                http_cqrs.app.user.User.Draft { name: "Charlie", email: "alice@example.com" },
+            )?
+            "ok"
+        } catch {
+            http_cqrs.app.user.User.AlreadyExists.DuplicateEmail => "dup_email"
+            _ => ?
+        }
+        assert dup == "dup_email"
+
+        // Alice creates a private recipe
+        let r = http_cqrs.app.recipe.create(
+            "alice",
+            http_cqrs.app.recipe.Recipe.Draft {
+                title: "Dashi",
+                description: "Kombu and bonito",
+                visibility: .Private,
+            },
+        )?
+
+        // Alice can get it; Bob gets NotFound (masked 404)
+        let view_alice = http_cqrs.app.recipe.get("alice", r.id)?
+        assert view_alice.author_name == "Alice"
+        assert view_alice.title == "Dashi"
+
+        let bob_get = try {
+            let _ = http_cqrs.app.recipe.get("bob", r.id)?
+            "ok"
+        } catch {
+            http_cqrs.app.recipe.Recipe.NotFound {} => "not_found"
+            _ => ?
+        }
+        assert bob_get == "not_found"
+
+        // Share with Bob -> Bob can now get and edit
+        http_cqrs.app.recipe.share("alice", r.id, "bob")?
+        let view_bob = http_cqrs.app.recipe.get("bob", r.id)?
+        assert view_bob.id == r.id
+
+        let _updated = http_cqrs.app.recipe.update(
+            "bob",
+            r.id,
+            http_cqrs.app.recipe.Recipe.Patch { title: "Ichiban Dashi", description: "Refined" },
+        )?
+        assert http_cqrs.app.recipe.get("alice", r.id)?.title == "Ichiban Dashi"
+
+        // Transfer ownership to Bob (atomic SQLite transaction)
+        http_cqrs.app.recipe.transfer_ownership("alice", r.id, "bob")?
+        assert http_cqrs.authz.can_manage(r.id, "bob")?
+        assert http_cqrs.authz.can_edit(r.id, "alice")?
+        assert !http_cqrs.authz.can_manage(r.id, "alice")?
+    }
+}
+
+test "sqlite integration: list pagination returns all visible recipes in descending order without duplicates or gaps" {
+    provide {
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        Users,
+        Recipes,
+        Tuples,
+        SteppingClock,
+        http_cqrs.app.IdGen.Sequential("r"),
+    } {
+        migrate()?
+
+        let _alice = http_cqrs.app.user.create(
+            "alice",
+            http_cqrs.app.user.User.Draft { name: "Alice", email: "alice@example.com" },
+        )?
+        let _bob = http_cqrs.app.user.create(
+            "bob",
+            http_cqrs.app.user.User.Draft { name: "Bob", email: "bob@example.com" },
+        )?
+
+        // Create 5 recipes by Alice: 3 public, 2 private (1 shared with Bob)
+        let _r1 = http_cqrs.app.recipe.create("alice", http_cqrs.app.recipe.Recipe.Draft { title: "R1", description: "", visibility: .Public })?
+        let r2 = http_cqrs.app.recipe.create("alice", http_cqrs.app.recipe.Recipe.Draft { title: "R2", description: "", visibility: .Private })?
+        let _r3 = http_cqrs.app.recipe.create("alice", http_cqrs.app.recipe.Recipe.Draft { title: "R3", description: "", visibility: .Public })?
+        let _r4 = http_cqrs.app.recipe.create("alice", http_cqrs.app.recipe.Recipe.Draft { title: "R4", description: "", visibility: .Private })?
+        let _r5 = http_cqrs.app.recipe.create("alice", http_cqrs.app.recipe.Recipe.Draft { title: "R5", description: "", visibility: .Public })?
+        http_cqrs.app.recipe.share("alice", r2.id, "bob")?
+
+        // Bob should see 4 recipes (R5, R3, R2, R1) in descending order across pages of size 2
+        let page1 = http_cqrs.app.recipe.list("bob", 2, .None)?
+        assert page1.items.len() == 2
+        assert page1.items[0].title == "R5"
+        assert page1.items[1].title == "R3"
+        assert page1.next_page_token.is_some()
+
+        let page2 = http_cqrs.app.recipe.list("bob", 2, page1.next_page_token)?
+        assert page2.items.len() == 2
+        assert page2.items[0].title == "R2"
+        assert page2.items[1].title == "R1"
+        assert page2.next_page_token.is_none()
+
+        // Alice sees all 5 recipes when paging by 3
+        let a1 = http_cqrs.app.recipe.list("alice", 3, .None)?
+        assert a1.items.len() == 3
+        assert a1.next_page_token.is_some()
+        let a2 = http_cqrs.app.recipe.list("alice", 3, a1.next_page_token)?
+        assert a2.items.len() == 2
+        assert a2.next_page_token.is_none()
+    }
+}

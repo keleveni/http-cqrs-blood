@@ -1,0 +1,80 @@
+namespace http_cqrs.db
+
+@derive(sql.Row)
+priv struct RecipeRow {
+    id: str
+    user_id: str
+    title: str
+    description: str
+    visibility: str
+    created_at: str
+    updated_at: str
+}
+
+pub layer Recipes: http_cqrs.app.recipe.Storage needs { sql.Db } {
+    fn create(recipe: http_cqrs.app.recipe.Recipe) fails { http_cqrs.app.recipe.Storage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(recipe.id.clone()),
+            .Text(recipe.user_id.clone()),
+            .Text(recipe.title.clone()),
+            .Text(recipe.description.clone()),
+            .Text(recipe.visibility.to_str()),
+            .Text(recipe.created_at.clone()),
+            .Text(recipe.updated_at.clone()),
+        ]
+        let _ = sql.exec(
+            "INSERT INTO recipes (id, user_id, title, description, visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.app.recipe.Storage.Error { message: "$e" }
+        }
+    }
+
+    fn find(
+        id: str,
+    ) -> http_cqrs.app.recipe.Recipe fails { http_cqrs.app.recipe.Recipe.NotFound, http_cqrs.app.recipe.Storage.Error } {
+        let params: Vec<sql.Val> = [.Text(id.clone())]
+        let row_opt = sql.query_opt<RecipeRow>(
+            "SELECT id, user_id, title, description, visibility, created_at, updated_at FROM recipes WHERE id = ?",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.app.recipe.Storage.Error { message: "$e" }
+        }
+        let .Some(row) = row_opt else {
+            fail http_cqrs.app.recipe.Recipe.NotFound {}
+        }
+        let vis = http_cqrs.app.recipe.Visibility.from_str(row.visibility) catch {
+            e => fail http_cqrs.app.recipe.Storage.Error { message: "corrupt visibility: $e" }
+        }
+        http_cqrs.app.recipe.Recipe.reconstitute(
+            row.id,
+            row.user_id,
+            row.title,
+            row.description,
+            vis,
+            row.created_at,
+            row.updated_at,
+        )
+    }
+
+    fn update(
+        recipe: http_cqrs.app.recipe.Recipe,
+    ) fails { http_cqrs.app.recipe.Recipe.NotFound, http_cqrs.app.recipe.Storage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(recipe.title.clone()),
+            .Text(recipe.description.clone()),
+            .Text(recipe.visibility.to_str()),
+            .Text(recipe.updated_at.clone()),
+            .Text(recipe.id.clone()),
+        ]
+        let affected = sql.exec(
+            "UPDATE recipes SET title = ?, description = ?, visibility = ?, updated_at = ? WHERE id = ?",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.app.recipe.Storage.Error { message: "$e" }
+        }
+        if affected == 0 {
+            fail http_cqrs.app.recipe.Recipe.NotFound {}
+        }
+    }
+}

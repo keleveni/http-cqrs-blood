@@ -1,0 +1,264 @@
+namespace http_cqrs.authz
+
+pub struct TupleStorage.Transfer {
+    pub object_type: ObjectType
+    pub object_id: str
+    pub from_user_id: str
+    pub to_user_id: str
+    pub new_owner_tuple_id: str
+    pub demoted_editor_tuple_id: str
+    pub now: str
+}
+
+pub service TupleStorage {
+    fn has_relation(key: Tuple.Key) -> bool fails { TupleStorage.Error }
+    fn list_object_ids_by_user(
+        object_type: ObjectType,
+        user_id: str,
+        relations: Vec<Relation>,
+    ) -> Vec<str> fails { TupleStorage.Error }
+    fn insert(tuple: Tuple) fails { Tuple.AlreadyExists, TupleStorage.Error }
+    fn delete(key: Tuple.Key) fails { Tuple.NotFound, TupleStorage.Error }
+    fn transfer_ownership(req: TupleStorage.Transfer) fails { Tuple.NotFound, TupleStorage.Error }
+}
+
+priv fn matches_key(t: Tuple, key: Tuple.Key) -> bool {
+    t.object_type == key.object_type
+        && t.object_id == key.object_id
+        && t.relation == key.relation
+        && t.user_id == key.user_id
+}
+
+pub fn check(
+    object_type: ObjectType,
+    object_id: str,
+    perm: Permission,
+    user_id: str,
+) -> bool needs { TupleStorage } fails { TupleStorage.Error } {
+    for rel in perm.required_relations() {
+        let key = Tuple.Key {
+            object_type: object_type,
+            object_id: object_id.clone(),
+            relation: rel,
+            user_id: user_id.clone(),
+        }
+        if TupleStorage.has_relation(key)? {
+            return true
+        }
+    }
+    false
+}
+
+pub fn can_edit(recipe_id: str, user_id: str) -> bool needs { TupleStorage } fails { TupleStorage.Error } {
+    check(.Recipe, recipe_id, .Edit, user_id)?
+}
+
+pub fn can_share(recipe_id: str, user_id: str) -> bool needs { TupleStorage } fails { TupleStorage.Error } {
+    check(.Recipe, recipe_id, .Share, user_id)?
+}
+
+pub fn can_manage(recipe_id: str, user_id: str) -> bool needs { TupleStorage } fails { TupleStorage.Error } {
+    check(.Recipe, recipe_id, .Manage, user_id)?
+}
+
+pub fn editable_recipe_ids(user_id: str) -> Vec<str> needs { TupleStorage } fails { TupleStorage.Error } {
+    TupleStorage.list_object_ids_by_user(.Recipe, user_id, Permission.Edit.required_relations())?
+}
+
+// Read-only in-memory layer for unit testing checker logic without I/O.
+pub layer TupleStorage.Static(tuples: Vec<Tuple>): TupleStorage {
+    fn has_relation(key: Tuple.Key) -> bool fails { TupleStorage.Error } {
+        for t in tuples {
+            if matches_key(t, key) {
+                return true
+            }
+        }
+        false
+    }
+
+    fn list_object_ids_by_user(
+        object_type: ObjectType,
+        user_id: str,
+        relations: Vec<Relation>,
+    ) -> Vec<str> fails { TupleStorage.Error } {
+        let out: Vec<str> = []
+        for t in tuples {
+            if t.object_type == object_type
+                && t.user_id == user_id
+                && relations.contains(t.relation)
+                && !out.contains(t.object_id) {
+                out.push(t.object_id.clone())
+            }
+        }
+        out
+    }
+
+    fn insert(_tuple: Tuple) fails { Tuple.AlreadyExists, TupleStorage.Error } {
+        fail TupleStorage.Error { message: "read-only static tuple storage" }
+    }
+
+    fn delete(_key: Tuple.Key) fails { Tuple.NotFound, TupleStorage.Error } {
+        fail TupleStorage.Error { message: "read-only static tuple storage" }
+    }
+
+    fn transfer_ownership(_req: TupleStorage.Transfer) fails { Tuple.NotFound, TupleStorage.Error } {
+        fail TupleStorage.Error { message: "read-only static tuple storage" }
+    }
+}
+
+// Mutable in-memory layer for use-case tests with `provide`.
+pub layer TupleStorage.Memory: TupleStorage {
+    let store: Mutex<Vec<Tuple>> = Mutex.new([])
+
+    fn has_relation(key: Tuple.Key) -> bool fails { TupleStorage.Error } {
+        store.with { mut tuples =>
+            for t in tuples {
+                if matches_key(t, key) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn list_object_ids_by_user(
+        object_type: ObjectType,
+        user_id: str,
+        relations: Vec<Relation>,
+    ) -> Vec<str> fails { TupleStorage.Error } {
+        store.with { mut tuples =>
+            let out: Vec<str> = []
+            for t in tuples {
+                if t.object_type == object_type
+                    && t.user_id == user_id
+                    && relations.contains(t.relation)
+                    && !out.contains(t.object_id) {
+                    out.push(t.object_id.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn insert(tuple: Tuple) fails { Tuple.AlreadyExists, TupleStorage.Error } {
+        store.with { mut tuples =>
+            for t in tuples {
+                if t.object_type == tuple.object_type
+                    && t.object_id == tuple.object_id
+                    && t.relation == tuple.relation
+                    && t.user_id == tuple.user_id {
+                    fail Tuple.AlreadyExists {}
+                }
+            }
+            tuples.push(tuple.clone())
+        }
+    }
+
+    fn delete(key: Tuple.Key) fails { Tuple.NotFound, TupleStorage.Error } {
+        store.with { mut tuples =>
+            let before = tuples.len()
+            let next = [t.clone() for t in tuples if !matches_key(t, key)]
+            if next.len() == before {
+                fail Tuple.NotFound {}
+            }
+            tuples = next
+        }
+    }
+
+    fn transfer_ownership(req: TupleStorage.Transfer) fails { Tuple.NotFound, TupleStorage.Error } {
+        store.with { mut tuples =>
+            let next: Vec<Tuple> = []
+            let found_owner = false
+            let has_demoted_editor = false
+            for t in tuples {
+                if t.object_type == req.object_type && t.object_id == req.object_id {
+                    if t.relation == .Owner && t.user_id == req.from_user_id {
+                        found_owner = true
+                    } else if t.relation == .Editor && t.user_id == req.to_user_id {
+                        // Drop redundant editor tuple on new owner.
+                    } else {
+                        if t.relation == .Editor && t.user_id == req.from_user_id {
+                            has_demoted_editor = true
+                        }
+                        next.push(t.clone())
+                    }
+                } else {
+                    next.push(t.clone())
+                }
+            }
+            if !found_owner {
+                fail Tuple.NotFound {}
+            }
+            next.push(Tuple {
+                id: req.new_owner_tuple_id.clone(),
+                object_type: req.object_type,
+                object_id: req.object_id.clone(),
+                relation: .Owner,
+                user_id: req.to_user_id.clone(),
+                created_at: req.now.clone(),
+            })
+            if !has_demoted_editor {
+                next.push(Tuple {
+                    id: req.demoted_editor_tuple_id.clone(),
+                    object_type: req.object_type,
+                    object_id: req.object_id.clone(),
+                    relation: .Editor,
+                    user_id: req.from_user_id.clone(),
+                    created_at: req.now.clone(),
+                })
+            }
+            tuples = next
+        }
+    }
+}
+
+test "checker evaluates owner, editor, and outsider permissions" {
+    let tuples: Vec<Tuple> = [
+        Tuple {
+            id: "t1",
+            object_type: .Recipe,
+            object_id: "r1",
+            relation: .Owner,
+            user_id: "alice",
+            created_at: "2026-01-01T00:00:00Z",
+        },
+        Tuple {
+            id: "t2",
+            object_type: .Recipe,
+            object_id: "r1",
+            relation: .Editor,
+            user_id: "bob",
+            created_at: "2026-01-01T00:00:00Z",
+        },
+        Tuple {
+            id: "t3",
+            object_type: .Recipe,
+            object_id: "r2",
+            relation: .Owner,
+            user_id: "bob",
+            created_at: "2026-01-01T00:00:00Z",
+        },
+    ]
+
+    provide { TupleStorage.Static(tuples) } {
+        assert can_edit("r1", "alice")?
+        assert can_share("r1", "alice")?
+        assert can_manage("r1", "alice")?
+
+        assert can_edit("r1", "bob")?
+        assert !can_share("r1", "bob")?
+        assert !can_manage("r1", "bob")?
+
+        assert !can_edit("r1", "charlie")?
+        assert !can_share("r1", "charlie")?
+        assert !can_manage("r1", "charlie")?
+
+        let bob_ids = editable_recipe_ids("bob")?
+        assert bob_ids.len() == 2
+        assert bob_ids.contains("r1")
+        assert bob_ids.contains("r2")
+
+        let charlie_ids = editable_recipe_ids("charlie")?
+        assert charlie_ids.is_empty()
+    }
+}

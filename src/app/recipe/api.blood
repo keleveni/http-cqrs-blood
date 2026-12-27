@@ -1,0 +1,276 @@
+namespace http_cqrs.app.recipe
+
+@derive(Eq, Show, std.Json)
+pub struct CreateRequest {
+    pub title: str
+    pub description: str
+    pub visibility: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateRequest {
+    pub title: str
+    pub description: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChangeVisibilityRequest {
+    pub visibility: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShareRequest {
+    pub target_user_id: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TransferRequest {
+    pub target_user_id: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecipeResponse {
+    pub id: str
+    pub user_id: str
+    pub title: str
+    pub description: str
+    pub visibility: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    BadRequest { message: str }
+    Unauthorized
+    Forbidden
+    NotFound
+    Conflict { message: str }
+    Internal
+}
+
+impl http.Status for ApiError {
+    fn status(e: ApiError) -> u16 {
+        match e {
+            .BadRequest { .. } => 400
+            .Unauthorized => 401
+            .Forbidden => 403
+            .NotFound => 404
+            .Conflict { .. } => 409
+            .Internal => 500
+        }
+    }
+}
+
+priv fn require_actor(actor_id: Option<str>) -> str fails { ApiError } {
+    let .Some(id) = actor_id else {
+        fail .Unauthorized
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        fail .Unauthorized
+    }
+    trimmed
+}
+
+priv fn to_response(r: Recipe) -> RecipeResponse {
+    RecipeResponse {
+        id: r.id.clone(),
+        user_id: r.user_id.clone(),
+        title: r.title.clone(),
+        description: r.description.clone(),
+        visibility: r.visibility.to_str(),
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    }
+}
+
+priv fn map_invalid(err: Recipe.Invalid) -> ApiError {
+    match err {
+        .EmptyId => .BadRequest { message: "empty recipe id" }
+        .EmptyUserId => .BadRequest { message: "empty user id" }
+        .EmptyTitle => .BadRequest { message: "title is required" }
+        .TitleTooLong { max, .. } => .BadRequest { message: "title exceeds $max bytes" }
+        .DescriptionTooLong { max, .. } => .BadRequest { message: "description exceeds $max bytes" }
+    }
+}
+
+pub fn handle_create(
+    actor_id: Option<str>,
+    body: CreateRequest,
+) -> RecipeResponse needs {
+    Storage,
+    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.Clock,
+    http_cqrs.app.IdGen,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    let vis = Visibility.from_str(body.visibility) catch {
+        Visibility.Invalid { value } => fail .BadRequest { message: "invalid visibility: $value" }
+    }
+    let draft = Recipe.Draft {
+        title: body.title.clone(),
+        description: body.description.clone(),
+        visibility: vis,
+    }
+    let recipe = create(actor, draft) catch {
+        Recipe.Invalid.EmptyId => fail map_invalid(.EmptyId)
+        Recipe.Invalid.EmptyUserId => fail map_invalid(.EmptyUserId)
+        Recipe.Invalid.EmptyTitle => fail map_invalid(.EmptyTitle)
+        Recipe.Invalid.TitleTooLong { max, actual } => fail map_invalid(.TitleTooLong { max: max, actual: actual })
+        Recipe.Invalid.DescriptionTooLong { max, actual } => fail map_invalid(.DescriptionTooLong { max: max, actual: actual })
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+    to_response(recipe)
+}
+
+pub fn handle_update(
+    actor_id: Option<str>,
+    id: str,
+    body: UpdateRequest,
+) -> RecipeResponse needs {
+    Storage,
+    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.Clock,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    let patch = Recipe.Patch { title: body.title.clone(), description: body.description.clone() }
+    let recipe = update(actor, id, patch) catch {
+        Recipe.Invalid.EmptyId => fail map_invalid(.EmptyId)
+        Recipe.Invalid.EmptyUserId => fail map_invalid(.EmptyUserId)
+        Recipe.Invalid.EmptyTitle => fail map_invalid(.EmptyTitle)
+        Recipe.Invalid.TitleTooLong { max, actual } => fail map_invalid(.TitleTooLong { max: max, actual: actual })
+        Recipe.Invalid.DescriptionTooLong { max, actual } => fail map_invalid(.DescriptionTooLong { max: max, actual: actual })
+        Recipe.NotFound {} => fail .NotFound
+        Forbidden {} => fail .Forbidden
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+    to_response(recipe)
+}
+
+pub fn handle_change_visibility(
+    actor_id: Option<str>,
+    id: str,
+    body: ChangeVisibilityRequest,
+) -> RecipeResponse needs {
+    Storage,
+    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.Clock,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    let vis = Visibility.from_str(body.visibility) catch {
+        Visibility.Invalid { value } => fail .BadRequest { message: "invalid visibility: $value" }
+    }
+    let recipe = change_visibility(actor, id, vis) catch {
+        Recipe.NotFound {} => fail .NotFound
+        Forbidden {} => fail .Forbidden
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+    to_response(recipe)
+}
+
+pub fn handle_share(
+    actor_id: Option<str>,
+    id: str,
+    body: ShareRequest,
+) needs {
+    Storage,
+    http_cqrs.app.user.Storage,
+    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.Clock,
+    http_cqrs.app.IdGen,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    share(actor, id, body.target_user_id) catch {
+        Recipe.NotFound {} => fail .NotFound
+        TargetUserNotFound {} => fail .NotFound
+        Forbidden {} => fail .Forbidden
+        ShareError.AlreadyShared => fail .Conflict { message: "already shared" }
+        ShareError.CannotShareWithOwner => fail .BadRequest { message: "cannot share with owner" }
+        ShareError.CannotUnshareOwner => fail .BadRequest { message: "cannot unshare owner" }
+        ShareError.ShareNotFound => fail .NotFound
+        ShareError.CannotTransferToSelf => fail .BadRequest { message: "cannot transfer to self" }
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.app.user.Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+}
+
+pub fn handle_unshare(
+    actor_id: Option<str>,
+    id: str,
+    target_user_id: str,
+) needs {
+    Storage,
+    http_cqrs.authz.TupleStorage,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    unshare(actor, id, target_user_id) catch {
+        Recipe.NotFound {} => fail .NotFound
+        Forbidden {} => fail .Forbidden
+        ShareError.CannotUnshareOwner => fail .BadRequest { message: "cannot unshare owner" }
+        ShareError.ShareNotFound => fail .NotFound
+        ShareError.AlreadyShared => fail .Conflict { message: "already shared" }
+        ShareError.CannotShareWithOwner => fail .BadRequest { message: "cannot share with owner" }
+        ShareError.CannotTransferToSelf => fail .BadRequest { message: "cannot transfer to self" }
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+}
+
+pub fn handle_transfer_ownership(
+    actor_id: Option<str>,
+    id: str,
+    body: TransferRequest,
+) needs {
+    Storage,
+    http_cqrs.app.user.Storage,
+    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.Clock,
+    http_cqrs.app.IdGen,
+} fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    transfer_ownership(actor, id, body.target_user_id) catch {
+        Recipe.NotFound {} => fail .NotFound
+        TargetUserNotFound {} => fail .NotFound
+        Forbidden {} => fail .Forbidden
+        ShareError.CannotTransferToSelf => fail .BadRequest { message: "cannot transfer ownership to self" }
+        ShareError.AlreadyShared => fail .Conflict { message: "already shared" }
+        ShareError.CannotShareWithOwner => fail .BadRequest { message: "cannot share with owner" }
+        ShareError.CannotUnshareOwner => fail .BadRequest { message: "cannot unshare owner" }
+        ShareError.ShareNotFound => fail .NotFound
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.app.user.Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+}
+
+pub fn handle_get(
+    actor_id: Option<str>,
+    id: str,
+) -> RecipeView needs { sql.Db, http_cqrs.authz.TupleStorage } fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    get(actor, id) catch {
+        Recipe.NotFound {} => fail .NotFound
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+}
+
+pub fn handle_list(
+    actor_id: Option<str>,
+    page_size: Option<u64>,
+    page_token: Option<str>,
+) -> ListPage needs { sql.Db, http_cqrs.authz.TupleStorage } fails { ApiError } {
+    let actor = require_actor(actor_id)?
+    let size = page_size ?? 0
+    list(actor, size, page_token) catch {
+        InvalidPageSize { value } => fail .BadRequest { message: "invalid page_size: $value" }
+        http_cqrs.cursor.Error { reason } => fail .BadRequest { message: "invalid page_token: $reason" }
+        Storage.Error { .. } => fail .Internal
+        http_cqrs.authz.TupleStorage.Error { .. } => fail .Internal
+    }
+}

@@ -1,0 +1,159 @@
+namespace http_cqrs.authz
+
+// 3 users (bits 0, 1, 2) represented as bitmasks so the model checker can
+// exhaustively explore every reachable combination of visibility, owners, and editors.
+priv const NUM_USERS: u8 = 3
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LastTransfer {
+    None
+    Moved { from: u8, to: u8 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RebacState {
+    is_public: bool
+    owners: u8
+    editors: u8
+    last_transfer: LastTransfer
+}
+
+@derive(Copy, Eq, Show)
+priv enum RebacAction {
+    SetPublic { actor: u8 }
+    SetPrivate { actor: u8 }
+    Share { actor: u8, target: u8 }
+    Unshare { actor: u8, target: u8 }
+    TransferOwnership { actor: u8, to: u8 }
+}
+
+@derive(Copy)
+priv struct RebacModel {}
+
+priv fn bit(u: u8) -> u8 {
+    match u {
+        0 => 1
+        1 => 2
+        _ => 4
+    }
+}
+
+priv fn has_bit(mask: u8, u: u8) -> bool {
+    (mask & bit(u)) != 0
+}
+
+priv fn model_can_edit(s: RebacState, u: u8) -> bool {
+    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Edit)
+    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Edit)
+    is_owner || is_editor
+}
+
+priv fn model_can_share(s: RebacState, u: u8) -> bool {
+    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Share)
+    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Share)
+    is_owner || is_editor
+}
+
+priv fn model_can_manage(s: RebacState, u: u8) -> bool {
+    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Manage)
+    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Manage)
+    is_owner || is_editor
+}
+
+// Mirrors the 2-stage view rule in README:
+// public OR user has edit permission (owner / editor).
+priv fn model_can_view(s: RebacState, u: u8) -> bool {
+    s.is_public || model_can_edit(s, u)
+}
+
+impl verify.Model<RebacState, RebacAction> for RebacModel {
+    fn init(_m: RebacModel, mut out: Vec<RebacState>) {
+        out.push(RebacState { is_public: false, owners: bit(0), editors: 0, last_transfer: .None })
+        out.push(RebacState { is_public: true, owners: bit(0), editors: 0, last_transfer: .None })
+    }
+
+    fn actions(_m: RebacModel, _s: RebacState, mut out: Vec<RebacAction>) {
+        for actor in 0u8..NUM_USERS {
+            out.push(.SetPublic { actor: actor })
+            out.push(.SetPrivate { actor: actor })
+            for target in 0u8..NUM_USERS {
+                out.push(.Share { actor: actor, target: target })
+                out.push(.Unshare { actor: actor, target: target })
+                out.push(.TransferOwnership { actor: actor, to: target })
+            }
+        }
+    }
+
+    fn step(_m: RebacModel, s: RebacState, a: RebacAction) -> Option<RebacState> {
+        match a {
+            .SetPublic { actor } => {
+                if !model_can_manage(s, actor) {
+                    return .None
+                }
+                .Some(RebacState { is_public: true, last_transfer: .None, ..s })
+            }
+            .SetPrivate { actor } => {
+                if !model_can_manage(s, actor) {
+                    return .None
+                }
+                .Some(RebacState { is_public: false, last_transfer: .None, ..s })
+            }
+            .Share { actor, target } => {
+                if !model_can_share(s, actor) || has_bit(s.owners, target) || has_bit(s.editors, target) {
+                    return .None
+                }
+                .Some(RebacState { editors: s.editors | bit(target), last_transfer: .None, ..s })
+            }
+            .Unshare { actor, target } => {
+                if !model_can_share(s, actor) || !has_bit(s.editors, target) {
+                    return .None
+                }
+                .Some(RebacState { editors: s.editors & (~bit(target)), last_transfer: .None, ..s })
+            }
+            .TransferOwnership { actor, to } => {
+                if !model_can_manage(s, actor) || actor == to {
+                    return .None
+                }
+                let next_owners = (s.owners & (~bit(actor))) | bit(to)
+                let next_editors = (s.editors & (~bit(to))) | bit(actor)
+                .Some(RebacState {
+                    owners: next_owners,
+                    editors: next_editors,
+                    last_transfer: .Moved { from: actor, to: to },
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: RebacModel, s: RebacState, mut _broken: Vec<verify.FailureId>) {
+        // Invariant 1: Every recipe always has at least one owner.
+        assert s.owners != 0
+
+        // Invariant 2: A private recipe is never viewable by anyone other than owner/editor.
+        if !s.is_public {
+            for u in 0u8..NUM_USERS {
+                let authorized = has_bit(s.owners, u) || has_bit(s.editors, u)
+                assert model_can_view(s, u) == authorized
+            }
+        }
+
+        // Invariant 3: Right after TransferOwnership, former owner is editor (no manage/share),
+        // and new owner has manage & share.
+        if s.last_transfer is .Moved { from, to } {
+            assert has_bit(s.editors, from)
+            assert model_can_edit(s, from)
+            assert !model_can_manage(s, from)
+            assert !model_can_share(s, from)
+
+            assert has_bit(s.owners, to)
+            assert model_can_manage(s, to)
+            assert model_can_share(s, to)
+        }
+    }
+}
+
+test "rebac model checking proves all invariants across all reachable states" {
+    let sp = verify.spec<RebacModel, RebacState, RebacAction>(RebacModel {})
+    let _space = sp.explore(verify.ExploreOptions { name: "rebac_safety" })
+}

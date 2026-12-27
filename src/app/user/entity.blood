@@ -1,0 +1,97 @@
+namespace http_cqrs.app.user
+
+pub const MAX_NAME_LEN: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum User.Invalid {
+    EmptyId
+    EmptyName
+    NameTooLong { max: u64, actual: u64 }
+    EmptyEmail
+    InvalidEmail
+}
+
+pub struct User.Draft {
+    pub name: str
+    pub email: str
+}
+
+@derive(Eq, Show)
+pub struct User {
+    priv id: str
+    priv name: str
+    priv email: str
+    priv created_at: str
+    priv updated_at: str
+}
+
+priv fn validate_name(raw: str) -> str fails { User.Invalid } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .EmptyName
+    }
+    if trimmed.len() > MAX_NAME_LEN {
+        fail .NameTooLong { max: MAX_NAME_LEN, actual: trimmed.len() }
+    }
+    trimmed
+}
+
+priv fn validate_email(raw: str) -> str fails { User.Invalid } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .EmptyEmail
+    }
+    let at = trimmed.find("@") catch {
+        NotFound { .. } => fail .InvalidEmail
+    }
+    if at == 0 || at + 1 >= trimmed.len() {
+        fail .InvalidEmail
+    }
+    trimmed
+}
+
+pub fn User.new(id: str, draft: User.Draft, now: str) -> User fails { User.Invalid } {
+    let trimmed_id = id.trim()
+    if trimmed_id.is_empty() {
+        fail .EmptyId
+    }
+    let valid_name = validate_name(draft.name)?
+    let valid_email = validate_email(draft.email)?
+    User {
+        id: trimmed_id,
+        name: valid_name,
+        email: valid_email,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+}
+
+test "user new trims and stores valid fields" {
+    let u = User.new(
+        "  sub-123  ",
+        User.Draft { name: "  Alice  ", email: " alice@example.com " },
+        "2026-01-01T00:00:00Z",
+    )?
+    assert u.id == "sub-123"
+    assert u.name == "Alice"
+    assert u.email == "alice@example.com"
+    assert u.created_at == "2026-01-01T00:00:00Z"
+    assert u.updated_at == "2026-01-01T00:00:00Z"
+}
+
+test "user new rejects invalid inputs" {
+    let ok_draft = User.Draft { name: "Alice", email: "alice@example.com" }
+    assert (try User.new("   ", ok_draft, "2026-01-01T00:00:00Z")) == .Err(.EmptyId)
+
+    let empty_name = User.Draft { name: "   ", email: "alice@example.com" }
+    assert (try User.new("sub-1", empty_name, "2026-01-01T00:00:00Z")) == .Err(.EmptyName)
+
+    let empty_email = User.Draft { name: "Alice", email: "" }
+    assert (try User.new("sub-1", empty_email, "2026-01-01T00:00:00Z")) == .Err(.EmptyEmail)
+
+    let bad_email = User.Draft { name: "Alice", email: "not-an-email" }
+    assert (try User.new("sub-1", bad_email, "2026-01-01T00:00:00Z")) == .Err(.InvalidEmail)
+
+    let edge_email = User.Draft { name: "Alice", email: "@example.com" }
+    assert (try User.new("sub-1", edge_email, "2026-01-01T00:00:00Z")) == .Err(.InvalidEmail)
+}

@@ -1,0 +1,71 @@
+namespace http_cqrs.app.user
+
+@derive(Eq, Show, std.Json)
+pub struct CreateRequest {
+    pub name: str
+    pub email: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UserResponse {
+    pub id: str
+    pub name: str
+    pub email: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    BadRequest { message: str }
+    Unauthorized
+    Conflict { message: str }
+    Internal
+}
+
+impl http.Status for ApiError {
+    fn status(e: ApiError) -> u16 {
+        match e {
+            .BadRequest { .. } => 400
+            .Unauthorized => 401
+            .Conflict { .. } => 409
+            .Internal => 500
+        }
+    }
+}
+
+priv fn require_actor(actor_id: Option<str>) -> str fails { ApiError } {
+    let .Some(id) = actor_id else {
+        fail .Unauthorized
+    }
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        fail .Unauthorized
+    }
+    trimmed
+}
+
+pub fn handle_create(
+    actor_id: Option<str>,
+    body: CreateRequest,
+) -> UserResponse needs { Storage, http_cqrs.app.Clock } fails { ApiError } {
+    let sub = require_actor(actor_id)?
+    let draft = User.Draft { name: body.name.clone(), email: body.email.clone() }
+    let user = create(sub, draft) catch {
+        User.Invalid.EmptyId => fail .BadRequest { message: "empty user id" }
+        User.Invalid.EmptyName => fail .BadRequest { message: "name is required" }
+        User.Invalid.NameTooLong { max, .. } => fail .BadRequest { message: "name exceeds $max bytes" }
+        User.Invalid.EmptyEmail => fail .BadRequest { message: "email is required" }
+        User.Invalid.InvalidEmail => fail .BadRequest { message: "invalid email format" }
+        User.AlreadyExists.DuplicateId => fail .Conflict { message: "user already exists" }
+        User.AlreadyExists.DuplicateEmail => fail .Conflict { message: "email already registered" }
+        Storage.Error { .. } => fail .Internal
+    }
+    UserResponse {
+        id: user.id.clone(),
+        name: user.name.clone(),
+        email: user.email.clone(),
+        created_at: user.created_at.clone(),
+        updated_at: user.updated_at.clone(),
+    }
+}

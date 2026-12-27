@@ -1,0 +1,127 @@
+namespace http_cqrs.authz
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ObjectType {
+    Recipe
+}
+
+@derive(Eq, Show)
+pub struct ObjectType.Invalid {
+    pub value: str
+}
+
+pub fn ObjectType.to_str(t: ObjectType) -> str {
+    match t {
+        .Recipe => "recipe"
+    }
+}
+
+pub fn ObjectType.from_str(raw: str) -> ObjectType fails { ObjectType.Invalid } {
+    match raw {
+        "recipe" => .Recipe
+        _ => fail ObjectType.Invalid { value: raw.clone() }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Relation {
+    Owner
+    Editor
+}
+
+@derive(Eq, Show)
+pub struct Relation.Invalid {
+    pub value: str
+}
+
+pub fn Relation.to_str(r: Relation) -> str {
+    match r {
+        .Owner => "owner"
+        .Editor => "editor"
+    }
+}
+
+pub fn Relation.from_str(raw: str) -> Relation fails { Relation.Invalid } {
+    match raw {
+        "owner" => .Owner
+        "editor" => .Editor
+        _ => fail Relation.Invalid { value: raw.clone() }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Permission {
+    Edit
+    Share
+    Manage
+}
+
+pub fn Relation.grants(rel: Relation, perm: Permission) -> bool {
+    match rel {
+        .Owner => true
+        .Editor => match perm {
+            .Edit => true
+            .Share => false
+            .Manage => false
+        }
+    }
+}
+
+pub fn Permission.required_relations(perm: Permission) -> Vec<Relation> {
+    match perm {
+        .Edit => [.Owner, .Editor]
+        .Share => [.Owner]
+        .Manage => [.Owner]
+    }
+}
+
+@derive(Eq, Show)
+pub struct Tuple {
+    pub id: str
+    pub object_type: ObjectType
+    pub object_id: str
+    pub relation: Relation
+    pub user_id: str
+    pub created_at: str
+}
+
+@derive(Eq, Show)
+pub struct Tuple.Key {
+    pub object_type: ObjectType
+    pub object_id: str
+    pub relation: Relation
+    pub user_id: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tuple.AlreadyExists {}
+
+@derive(Copy, Eq, Show)
+pub struct Tuple.NotFound {}
+
+@derive(Eq, Show)
+pub struct TupleStorage.Error {
+    pub message: str
+}
+
+test "relation hierarchy: owner implies editor" {
+    assert Relation.Owner.grants(.Edit)
+    assert Relation.Owner.grants(.Share)
+    assert Relation.Owner.grants(.Manage)
+
+    assert Relation.Editor.grants(.Edit)
+    assert !Relation.Editor.grants(.Share)
+    assert !Relation.Editor.grants(.Manage)
+}
+
+test "relation and object_type from_str and to_str" {
+    assert ObjectType.from_str("recipe")? == .Recipe
+    assert ObjectType.Recipe.to_str() == "recipe"
+    assert (try ObjectType.from_str("user")).is_err()
+
+    assert Relation.from_str("owner")? == .Owner
+    assert Relation.from_str("editor")? == .Editor
+    assert Relation.Owner.to_str() == "owner"
+    assert Relation.Editor.to_str() == "editor"
+    assert (try Relation.from_str("viewer")).is_err()
+}

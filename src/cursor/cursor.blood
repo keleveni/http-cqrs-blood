@@ -1,0 +1,84 @@
+namespace http_cqrs.cursor
+
+@derive(Eq, Show, std.Json)
+pub struct PageCursor {
+    pub created_at: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub reason: str
+}
+
+pub fn encode(c: PageCursor) -> str {
+    let json = std.json.encode(c)
+    let raw = std.bytes.of_str(json)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+pub fn decode(token: str) -> PageCursor fails { Error } {
+    if token.is_empty() {
+        fail Error { reason: "empty token" }
+    }
+    let raw_token = std.bytes.of_str(token)
+    let decoded_bytes = std.enc.base64_decode_vec(raw_token.view_of(), .UrlNoPad) catch {
+        std.Malformed { .. } => fail Error { reason: "invalid base64url" }
+    }
+    let json = std.text.from_utf8(decoded_bytes) catch {
+        std.Malformed { .. } => fail Error { reason: "invalid utf-8" }
+    }
+    let c = std.json.decode<PageCursor>(json) catch {
+        std.json.Bad { .. } => fail Error { reason: "invalid json" }
+    }
+    if c.created_at.is_empty() || c.id.is_empty() {
+        fail Error { reason: "empty cursor field" }
+    }
+    c
+}
+
+test "cursor encode and decode roundtrip" {
+    let c = PageCursor { created_at: "2026-12-27T12:34:56Z", id: "550e8400-e29b-41d4-a716-446655440000" }
+    let token = encode(c)
+    assert !token.is_empty()
+    assert decode(token)? == c
+}
+
+test "cursor decode rejects invalid tokens" {
+    assert (try decode("")).is_err()
+    assert (try decode("!!!not-base64!!!")).is_err()
+    let not_json = std.enc.base64_str(std.bytes.of_str("hello").view_of(), .UrlNoPad)
+    assert (try decode(not_json)).is_err()
+    let missing_id = std.enc.base64_str(std.bytes.of_str("{\"created_at\":\"2026-01-01T00:00:00Z\",\"id\":\"\"}").view_of(), .UrlNoPad)
+    assert (try decode(missing_id)).is_err()
+}
+
+test "cursor property: roundtrip for arbitrary non-empty cursors" {
+    verify.property(verify.TrialOptions { seed: 42, trials: 200, name: "cursor_roundtrip" }) { mut t =>
+        let created_at = t.utf8(40)
+        let id = t.utf8(40)
+        if created_at.is_empty() || id.is_empty() {
+            true
+        } else {
+            let c = PageCursor { created_at: created_at, id: id }
+            let token = encode(c)
+            match try decode(token) {
+                .Ok(got) => got == c
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+test "cursor property: arbitrary token never traps and valid decode re-encodes stably" {
+    verify.property(verify.TrialOptions { seed: 99, trials: 200, name: "cursor_decode_safety" }) { mut t =>
+        let token = t.ascii(80)
+        match try decode(token) {
+            .Err(_) => true
+            .Ok(c) => match try decode(encode(c)) {
+                .Ok(c2) => c2 == c
+                .Err(_) => false
+            }
+        }
+    }
+}

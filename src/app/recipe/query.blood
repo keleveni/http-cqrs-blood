@@ -1,0 +1,141 @@
+namespace http_cqrs.app.recipe
+
+pub const DEFAULT_PAGE_SIZE: u64 = 20
+pub const MAX_PAGE_SIZE: u64 = 100
+
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct RecipeView {
+    pub id: str
+    pub user_id: str
+    pub author_name: str
+    pub title: str
+    pub description: str
+    pub visibility: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListPage {
+    pub items: Vec<RecipeView>
+    pub next_page_token: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidPageSize {
+    pub value: u64
+}
+
+priv fn placeholders(count: u64) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count {
+        parts.push("?")
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn get(
+    actor_id: str,
+    recipe_id: str,
+) -> RecipeView needs { sql.Db, http_cqrs.authz.TupleStorage } fails {
+    Recipe.NotFound,
+    Storage.Error,
+    http_cqrs.authz.TupleStorage.Error,
+} {
+    let params: Vec<sql.Val> = [.Text(recipe_id.clone())]
+    let row_opt = sql.query_opt<RecipeView>(
+        """
+SELECT r.id, r.user_id, u.name AS author_name, r.title, r.description, r.visibility, r.created_at, r.updated_at
+FROM recipes r
+JOIN users u ON u.id = r.user_id
+WHERE r.id = ?
+""",
+        params.view_of(),
+    ) catch {
+        e => fail Storage.Error { message: "$e" }
+    }
+    let .Some(row) = row_opt else {
+        fail Recipe.NotFound {}
+    }
+    if row.visibility != "public" && !http_cqrs.authz.can_edit(row.id, actor_id)? {
+        fail Recipe.NotFound {}
+    }
+    row
+}
+
+pub fn list(
+    actor_id: str,
+    page_size: u64,
+    page_token: Option<str>,
+) -> ListPage needs { sql.Db, http_cqrs.authz.TupleStorage } fails {
+    InvalidPageSize,
+    http_cqrs.cursor.Error,
+    Storage.Error,
+    http_cqrs.authz.TupleStorage.Error,
+} {
+    let limit = if page_size == 0 {
+        DEFAULT_PAGE_SIZE
+    } else if page_size > MAX_PAGE_SIZE {
+        fail InvalidPageSize { value: page_size }
+    } else {
+        page_size
+    }
+
+    let decoded_cursor: Option<http_cqrs.cursor.PageCursor> = match page_token {
+        .Some(tok) if !tok.is_empty() => .Some(http_cqrs.cursor.decode(tok)?)
+        _ => .None
+    }
+
+    let editable_ids = http_cqrs.authz.editable_recipe_ids(actor_id)?
+
+    let params: Vec<sql.Val> = []
+    let visibility_sql = if editable_ids.is_empty() {
+        "r.visibility = 'public'"
+    } else {
+        for id in editable_ids {
+            params.push(.Text(id.clone()))
+        }
+        let ph = placeholders(editable_ids.len())
+        "(r.visibility = 'public' OR r.id IN ($ph))"
+    }
+
+    let cursor_sql = if decoded_cursor is .Some(c) {
+        params.push(.Text(c.created_at.clone()))
+        params.push(.Text(c.created_at.clone()))
+        params.push(.Text(c.id.clone()))
+        " AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?))"
+    } else {
+        ""
+    }
+
+    let fetch_limit = (limit + 1).to_i64()
+    params.push(.Int(fetch_limit))
+
+    let query = """
+SELECT r.id, r.user_id, u.name AS author_name, r.title, r.description, r.visibility, r.created_at, r.updated_at
+FROM recipes r
+JOIN users u ON u.id = r.user_id
+WHERE $visibility_sql$cursor_sql
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT ?
+"""
+
+    let rows = sql.query_as<RecipeView>(query, params.view_of()) catch {
+        e => fail Storage.Error { message: "$e" }
+    }
+
+    if rows.len() > limit {
+        let items: Vec<RecipeView> = []
+        for i in 0..limit {
+            items.push(rows[i].clone())
+        }
+        let last = items[limit - 1].clone()
+        let next_token = http_cqrs.cursor.encode(http_cqrs.cursor.PageCursor {
+            created_at: last.created_at,
+            id: last.id,
+        })
+        ListPage { items: items, next_page_token: .Some(next_token) }
+    } else {
+        ListPage { items: rows, next_page_token: .None }
+    }
+}

@@ -1,0 +1,22 @@
+namespace http_cqrs.health
+
+@derive(Eq, Show, std.Json)
+pub struct Status {
+    pub status: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Unavailable {}
+
+impl http.Status for Unavailable {
+    fn status(_e: Unavailable) -> u16 {
+        503
+    }
+}
+
+pub fn check() -> Status needs { sql.Db } fails { Unavailable } {
+    if !http_cqrs.db.ping() {
+        fail Unavailable {}
+    }
+    Status { status: "ok" }
+}

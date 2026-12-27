@@ -1,0 +1,40 @@
+namespace http_cqrs.app
+
+pub service Clock {
+    fn now_rfc3339() -> str
+}
+
+pub service IdGen {
+    fn next_id() -> str
+}
+
+pub layer Clock.Live: Clock needs { std.sys.Clock } {
+    fn now_rfc3339() -> str {
+        std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+}
+
+pub layer Clock.Fixed(now: str): Clock {
+    fn now_rfc3339() -> str {
+        now.clone()
+    }
+}
+
+pub layer IdGen.Live: IdGen needs { std.sys.Clock } {
+    fn next_id() -> str {
+        let ts = std.sys.Clock.now()
+        let seq = std.sync.next_unique_id()
+        "${ts}-${seq}"
+    }
+}
+
+pub layer IdGen.Sequential(prefix: str): IdGen {
+    let counter: Mutex<u64> = Mutex.new(0)
+
+    fn next_id() -> str {
+        counter.with { mut n =>
+            n += 1
+            "$prefix-$n"
+        }
+    }
+}

@@ -1,0 +1,202 @@
+namespace http_cqrs.app.recipe
+
+pub const MAX_TITLE_LEN: u64 = 200
+pub const MAX_DESCRIPTION_LEN: u64 = 10000
+
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Public
+    Private
+}
+
+@derive(Eq, Show)
+pub struct Visibility.Invalid {
+    pub value: str
+}
+
+pub fn Visibility.to_str(v: Visibility) -> str {
+    match v {
+        .Public => "public"
+        .Private => "private"
+    }
+}
+
+pub fn Visibility.from_str(raw: str) -> Visibility fails { Visibility.Invalid } {
+    match raw {
+        "public" => .Public
+        "private" => .Private
+        _ => fail Visibility.Invalid { value: raw.clone() }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Recipe.Invalid {
+    EmptyId
+    EmptyUserId
+    EmptyTitle
+    TitleTooLong { max: u64, actual: u64 }
+    DescriptionTooLong { max: u64, actual: u64 }
+}
+
+pub struct Recipe.Draft {
+    pub title: str
+    pub description: str
+    pub visibility: Visibility
+}
+
+pub struct Recipe.Patch {
+    pub title: str
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct Recipe {
+    priv id: str
+    priv user_id: str
+    priv title: str
+    priv description: str
+    priv visibility: Visibility
+    priv created_at: str
+    priv updated_at: str
+}
+
+priv fn validate_title(raw: str) -> str fails { Recipe.Invalid } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .EmptyTitle
+    }
+    if trimmed.len() > MAX_TITLE_LEN {
+        fail .TitleTooLong { max: MAX_TITLE_LEN, actual: trimmed.len() }
+    }
+    trimmed
+}
+
+priv fn validate_description(raw: str) -> str fails { Recipe.Invalid } {
+    if raw.len() > MAX_DESCRIPTION_LEN {
+        fail .DescriptionTooLong { max: MAX_DESCRIPTION_LEN, actual: raw.len() }
+    }
+    raw.clone()
+}
+
+pub fn Recipe.new(
+    id: str,
+    user_id: str,
+    draft: Recipe.Draft,
+    now: str,
+) -> Recipe fails { Recipe.Invalid } {
+    let trimmed_id = id.trim()
+    if trimmed_id.is_empty() {
+        fail .EmptyId
+    }
+    let trimmed_user_id = user_id.trim()
+    if trimmed_user_id.is_empty() {
+        fail .EmptyUserId
+    }
+    let valid_title = validate_title(draft.title)?
+    let valid_desc = validate_description(draft.description)?
+    Recipe {
+        id: trimmed_id,
+        user_id: trimmed_user_id,
+        title: valid_title,
+        description: valid_desc,
+        visibility: draft.visibility,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+}
+
+pub fn Recipe.reconstitute(
+    id: str,
+    user_id: str,
+    title: str,
+    description: str,
+    visibility: Visibility,
+    created_at: str,
+    updated_at: str,
+) -> Recipe {
+    Recipe {
+        id: id.clone(),
+        user_id: user_id.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        visibility: visibility,
+        created_at: created_at.clone(),
+        updated_at: updated_at.clone(),
+    }
+}
+
+pub fn Recipe.edit(mut r: Recipe, patch: Recipe.Patch, now: str) fails { Recipe.Invalid } {
+    let valid_title = validate_title(patch.title)?
+    let valid_desc = validate_description(patch.description)?
+    r.title = valid_title
+    r.description = valid_desc
+    r.updated_at = now.clone()
+}
+
+pub fn Recipe.change_visibility(mut r: Recipe, visibility: Visibility, now: str) {
+    r.visibility = visibility
+    r.updated_at = now.clone()
+}
+
+pub fn Recipe.is_public(r: Recipe) -> bool { r.visibility == .Public }
+
+test "visibility from_str and to_str" {
+    assert Visibility.from_str("public")? == .Public
+    assert Visibility.from_str("private")? == .Private
+    assert Visibility.Public.to_str() == "public"
+    assert Visibility.Private.to_str() == "private"
+    let bad = try Visibility.from_str("unlisted")
+    assert bad == .Err(Visibility.Invalid { value: "unlisted" })
+}
+
+test "recipe new, edit, and change_visibility" {
+    let r = Recipe.new(
+        "recipe-1",
+        "user-1",
+        Recipe.Draft {
+            title: "  Miso Soup  ",
+            description: "Boil dashi and dissolve miso.",
+            visibility: .Private,
+        },
+        "2026-01-01T00:00:00Z",
+    )?
+    assert r.title == "Miso Soup"
+    assert !r.is_public()
+
+    r.edit(
+        Recipe.Patch { title: "Red Miso Soup", description: "Use akadashi." },
+        "2026-01-02T00:00:00Z",
+    )?
+    assert r.title == "Red Miso Soup"
+    assert r.description == "Use akadashi."
+    assert r.created_at == "2026-01-01T00:00:00Z"
+    assert r.updated_at == "2026-01-02T00:00:00Z"
+
+    r.change_visibility(.Public, "2026-01-03T00:00:00Z")
+    assert r.is_public()
+    assert r.updated_at == "2026-01-03T00:00:00Z"
+}
+
+test "recipe rejects invalid title and keeps original state on failed edit" {
+    let bad = try Recipe.new(
+        "r-1",
+        "u-1",
+        Recipe.Draft { title: "   ", description: "desc", visibility: .Public },
+        "2026-01-01T00:00:00Z",
+    )
+    assert bad == .Err(.EmptyTitle)
+
+    let r = Recipe.new(
+        "r-1",
+        "u-1",
+        Recipe.Draft { title: "Curry", description: "Spicy", visibility: .Public },
+        "2026-01-01T00:00:00Z",
+    )?
+    let res = try r.edit(
+        Recipe.Patch { title: "", description: "Updated" },
+        "2026-01-02T00:00:00Z",
+    )
+    assert res == .Err(.EmptyTitle)
+    assert r.title == "Curry"
+    assert r.updated_at == "2026-01-01T00:00:00Z"
+}

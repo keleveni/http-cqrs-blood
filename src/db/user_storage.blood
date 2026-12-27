@@ -1,0 +1,51 @@
+namespace http_cqrs.db
+
+@derive(sql.Row)
+priv struct PresentRow {
+    present: i64
+}
+
+pub layer Users: http_cqrs.app.user.Storage needs { sql.Db } {
+    fn create(
+        user: http_cqrs.app.user.User,
+    ) fails { http_cqrs.app.user.User.AlreadyExists, http_cqrs.app.user.Storage.Error } {
+        let params: Vec<sql.Val> = [
+            .Text(user.id.clone()),
+            .Text(user.name.clone()),
+            .Text(user.email.clone()),
+            .Text(user.created_at.clone()),
+            .Text(user.updated_at.clone()),
+        ]
+        let _ = sql.exec(
+            "INSERT INTO users (id, name, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            params.view_of(),
+        ) catch {
+            sql.Error.UniqueViolation => {
+                let id_params: Vec<sql.Val> = [.Text(user.id.clone())]
+                let id_hit = sql.query_opt<PresentRow>(
+                    "SELECT 1 AS present FROM users WHERE id = ? LIMIT 1",
+                    id_params.view_of(),
+                ) catch {
+                    e => fail http_cqrs.app.user.Storage.Error { message: "$e" }
+                }
+                if id_hit.is_some() {
+                    fail .DuplicateId
+                } else {
+                    fail .DuplicateEmail
+                }
+            }
+            e => fail http_cqrs.app.user.Storage.Error { message: "$e" }
+        }
+    }
+
+    fn exists(user_id: str) -> bool fails { http_cqrs.app.user.Storage.Error } {
+        let params: Vec<sql.Val> = [.Text(user_id.clone())]
+        let row = sql.query_opt<PresentRow>(
+            "SELECT 1 AS present FROM users WHERE id = ? LIMIT 1",
+            params.view_of(),
+        ) catch {
+            e => fail http_cqrs.app.user.Storage.Error { message: "$e" }
+        }
+        row.is_some()
+    }
+}
