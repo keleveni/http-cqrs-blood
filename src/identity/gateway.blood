@@ -1,0 +1,59 @@
+namespace http_cqrs.identity
+
+// HTTP header the front gateway (Envoy / ESPv2 / Caddy) sets after verifying the JWT.
+// Its value is the verified token payload as base64url-encoded JSON.
+pub const USER_INFO_HEADER: str = "X-Endpoint-API-UserInfo"
+
+@derive(Eq, Show, std.Json)
+pub struct UserInfo {
+    pub sub: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Unauthenticated {}
+
+pub fn UserInfo.decode(header: str) -> UserInfo fails { Unauthenticated } {
+    let raw = std.bytes.of_str(header.trim())
+    let decoded = std.enc.base64_decode_vec(raw.view_of(), .UrlNoPad) catch {
+        std.Malformed { .. } => fail Unauthenticated {}
+    }
+    let json = std.text.from_utf8(decoded) catch {
+        std.Malformed { .. } => fail Unauthenticated {}
+    }
+    std.json.decode<UserInfo>(json) catch {
+        std.json.Bad { .. } => fail Unauthenticated {}
+    }
+}
+
+pub fn UserInfo.encode(info: UserInfo) -> str {
+    let raw = std.bytes.of_str(std.json.encode(info))
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+// Extracts the authenticated `sub` from the gateway header.
+pub fn authenticate(header: Option<str>) -> str fails { Unauthenticated } {
+    let .Some(value) = header else {
+        fail Unauthenticated {}
+    }
+    let info = UserInfo.decode(value)?
+    let sub = info.sub.trim()
+    if sub.is_empty() {
+        fail Unauthenticated {}
+    }
+    sub
+}
+
+test "authenticate extracts sub from base64url JSON" {
+    let info = UserInfo { sub: "  alice  " }
+    let header = info.encode()
+    assert authenticate(.Some(header))? == "alice"
+}
+
+test "authenticate rejects missing, malformed, and empty-sub headers" {
+    assert (try authenticate(.None)) == .Err(Unauthenticated {})
+    assert (try authenticate(.Some("alice"))) == .Err(Unauthenticated {})
+    assert (try authenticate(.Some("!!!"))) == .Err(Unauthenticated {})
+    let blank = UserInfo { sub: "   " }
+    let empty_sub = blank.encode()
+    assert (try authenticate(.Some(empty_sub))) == .Err(Unauthenticated {})
+}

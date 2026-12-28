@@ -47,7 +47,7 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 
 | 操作 | HTTP エンドポイント案 | 必要権限 | 概要 | 主なエラー |
 | :--- | :--- | :--- | :--- | :--- |
-| `CreateRecipe` | `POST /v1/recipes` | 認証済みユーザー | レシピ作成＋作成者を `owner` tuple として登録 | `400` / `401` |
+| `CreateRecipe` | `POST /v1/recipes` | 認証済みかつ登録済みユーザー | レシピ作成＋作成者を `owner` tuple として同一トランザクションで登録 | `400`（未登録ユーザーを含む） / `401` |
 | `UpdateRecipe` | `PUT /v1/recipes/{id}` | `edit`（`owner` / `editor`） | `title`, `description` の更新 | `400` / `401` / `403` / `404` |
 | `ChangeVisibility` | `PATCH /v1/recipes/{id}/visibility` | `manage`（`owner` のみ） | 公開範囲を `public` / `private` へ変更 | `400` / `401` / `403` / `404` |
 | `ShareRecipe` | `POST /v1/recipes/{id}/shares` | `share`（`owner` のみ） | 既存ユーザーに `editor` 権限を付与（未付与の相手のみ、`owner` 付与不可） | `400` / `401` / `403` / `404` / `409` |
@@ -71,13 +71,15 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 
 ## アーキテクチャ設計
 
-### Feature-first + CQRS ディレクトリ構成（予定）
+### Feature-first + CQRS ディレクトリ構成
 
 ```text
 .
 ├── src/
 │   ├── main.blood                  # エントリーポイント（layer の組み立て・HTTP サーバー起動）
+│   ├── api_tests.blood             # ソケットレス HTTP ラウンドトリップテスト
 │   ├── app/
+│   │   ├── services.blood          # Clock / IdGen / Logger サービス
 │   │   ├── recipe/
 │   │   │   ├── entity.blood        # Recipe エンティティ・Visibility 値オブジェクト（カプセル化）
 │   │   │   ├── command.blood       # 書き込みユースケース（needs { RecipeStorage, Authz, ... }）
@@ -90,17 +92,18 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 │   ├── authz/
 │   │   ├── model.blood             # Tuple, ObjectType, Relation, Permission
 │   │   ├── checker.blood           # ReBAC 判定（CanEdit / CanShare / CanManage / EditableRecipeIDs）
-│   │   └── verify.blood            # モデル検査による ReBAC 不変条件の検証
+│   │   └── verify_tests.blood      # モデル検査による ReBAC 不変条件の検証
 │   ├── identity/
 │   │   └── gateway.blood           # X-Endpoint-API-UserInfo (base64url JSON) → sub 抽出
 │   ├── cursor/
-│   │   └── cursor.blood            # 不透明ページングトークン（encode / decode）＋プロパティテスト
+│   │   ├── cursor.blood            # 不透明ページングトークン（encode / decode）
+│   │   └── cursor_tests.blood      # プロパティテスト
 │   ├── db/
-│   │   ├── schema.sql              # SQLite スキーマ定義
-│   │   ├── sqlite.blood            # bsqlite 接続・マイグレーション適用・ヘルスチェック
+│   │   ├── sqlite.blood            # スキーマ定義（SCHEMA_SQL が唯一の正）・マイグレーション・ヘルスチェック・共通ヘルパー
 │   │   ├── recipe_storage.blood    # RecipeStorage の bsqlite layer 実装
 │   │   ├── user_storage.blood      # UserStorage の bsqlite layer 実装
-│   │   └── tuple_storage.blood     # TupleStorage の bsqlite layer 実装
+│   │   ├── tuple_storage.blood     # TupleStorage の bsqlite layer 実装
+│   │   └── db_tests.blood          # インメモリ SQLite 結合テスト
 │   └── health/
 │       └── api.blood               # /healthz エンドポイント
 └── README.md
@@ -112,6 +115,7 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 - **Query 層**: 守るべき書き込み不変条件がないため薄い読み取り層とし、`bsqlite` クエリから直接 `@derive(sql.Row)` 構造体へマッピングして読み取りモデルを返す。
 - **Entity**: フィールドを非公開にし、生成はコンストラクタ・変更は業務メソッド（`edit`, `change_visibility` 等）のみに限定する。`Visibility` は値型（enum）として不変に保つ。
 - **Authz**: `relation_tuples` に基づく関係判定のみを責務とし、フィーチャ（`app/`）に依存しない。
+- **権限定義の単一化**: `Permission.required_relations` は `Relation.grants` から導出し、実行時の判定とモデル検査が同じ定義を使う。
 
 ---
 
@@ -121,7 +125,7 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 
 - アプリ内部では JWT 検証を行わず、前段ゲートウェイが検証済みペイロードを載せた `X-Endpoint-API-UserInfo`（base64url エンコード済み JSON）から `sub` を抽出する。
 - `user.id` には IdP の `sub`（不透明文字列）をそのまま採用する。
-- ローカル開発時はゲートウェイなしでヘッダを直接渡して impersonate できる。
+- ローカル開発時はゲートウェイなしでヘッダを直接渡して impersonate できる（例: `{"sub":"alice"}` を base64url（パディングなし）でエンコードした値）。
 - 本番運用時は **ゲートウェイ経由でのみ到達可能** にし、クライアント由来の `X-Endpoint-API-UserInfo` を必ずストリップすること。また TLS 終端も前段リバースプロキシで行う。
 
 ### 認可（ReBAC）
@@ -134,7 +138,8 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
   - `manage`: `owner`
 - **閲覧判定の 2 段構成**:
   1. ユーザーが `edit` 権限を持つレシピ ID 群を `authz` が `relation_tuples` から判定する。
-  2. 公開範囲との合成（`visibility = 'public' OR id IN (...)`）は Query 側の SQL で行う。`recipes` クエリ自体は `relation_tuples` テーブルを直接参照しない。
+  2. 公開範囲との合成（`visibility = 'public' OR id IN (SELECT value FROM json_each(?))`）は Query 側の SQL で行う。ID 群は JSON 配列 1 パラメータで渡し、SQLite のバインド変数上限に依存しない。`recipes` クエリ自体は `relation_tuples` テーブルを直接参照しない。
+- **存在の秘匿**: 閲覧できない `private` レシピは、取得だけでなく更新・共有などのコマンドでも `404` を返す（`403` は閲覧はできるが権限が足りない場合のみ）。
 
 ---
 
@@ -146,13 +151,15 @@ Go 版で外部ツールや運用ルールで補っていた領域を、Blood �
 | :--- | :--- |
 | `db` (`bsqlite`) | SQLite の制約違反・未発見エラーをドメインエラー（`RecipeNotFound`, `AlreadyExists` 等）へ翻訳 |
 | `command` / `query` / `authz` | `fails { ... }` で返しうるドメインエラーを型で宣言 |
-| `api` (`@derive(http.Api)`) | ドメインエラーを安全な HTTP ステータス・メッセージへ変換。想定外の内部エラーは詳細をログのみに出力し、クライアントには汎用 `500` を返す |
+| `api` (`@derive(http.Api)`) | ドメインエラーを安全な HTTP ステータス・メッセージへ変換。想定外の内部エラーは詳細を `Logger` サービスでログのみに出力し、クライアントには汎用 `500` を返す |
+
+コマンドごとにエラー型を分けている（`Recipe.ShareError` / `Recipe.UnshareError` / `Recipe.TransferError`）ため、各ハンドラは実際に起こりうるエラーだけを変換する。
 
 ---
 
 ## SQLite スキーマ（`bsqlite`）
 
-PostgreSQL 版（`schema.pg.hcl`）を SQLite 向けに簡潔化した構成とする。
+PostgreSQL 版（`schema.pg.hcl`）を SQLite 向けに簡潔化した構成とする。実体は `src/db/sqlite.blood` の `SCHEMA_SQL` が唯一の正であり、下記はその抜粋。
 
 ```sql
 CREATE TABLE IF NOT EXISTS users (
@@ -199,7 +206,8 @@ CREATE INDEX IF NOT EXISTS idx_tuples_subject
 2. **モデル検査（`verify`）**
    - ReBAC の状態遷移（作成・公開範囲変更・共有・共有解除・所有権移譲）を探索し、以下を機械的に検証する：
      - `private` レシピは `owner` / `editor` 以外が閲覧できる状態に到達しない
-     - レシピには常に最低 1 人の `owner` が存在する（`UnshareRecipe` で `owner` は消せない）
+     - レシピには常にちょうど 1 人の `owner` が存在する（`UnshareRecipe` で `owner` は消せない）
+     - `edit` = `owner` / `editor`、`share` / `manage` = `owner` のみ（実装の権限テーブルを生の関係から検証）
      - `TransferOwnership` 後、旧 `owner` は `editor` になり新 `owner` が `manage` / `share` を持つ
 3. **プロパティベーステスト**
    - `cursor` の encode/decode ラウンドトリップ、不正トークン拒否

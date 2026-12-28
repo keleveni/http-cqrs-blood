@@ -1,0 +1,33 @@
+namespace http_cqrs.cursor
+
+// Property tests use the `verify` test dependency, so they live in a *_tests.blood file.
+
+test "cursor property: roundtrip for arbitrary non-empty cursors" {
+    verify.property(verify.TrialOptions { seed: 42, trials: 200, name: "cursor_roundtrip" }) { mut t =>
+        let created_at = t.utf8(40)
+        let id = t.utf8(40)
+        if created_at.is_empty() || id.is_empty() {
+            true
+        } else {
+            let c = PageCursor { created_at: created_at, id: id }
+            let token = encode(c)
+            match try decode(token) {
+                .Ok(got) => got == c
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+test "cursor property: arbitrary token never traps and valid decode re-encodes stably" {
+    verify.property(verify.TrialOptions { seed: 99, trials: 200, name: "cursor_decode_safety" }) { mut t =>
+        let token = t.ascii(80)
+        match try decode(token) {
+            .Err(_) => true
+            .Ok(c) => match try decode(encode(c)) {
+                .Ok(c2) => c2 == c
+                .Err(_) => false
+            }
+        }
+    }
+}

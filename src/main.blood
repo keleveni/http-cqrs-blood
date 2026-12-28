@@ -6,77 +6,77 @@ pub service Api {
     fn health() -> http_cqrs.health.Status fails { http_cqrs.health.Unavailable }
 
     @http.post(path: "/v1/users", status: 201)
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn create_user(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         body: http_cqrs.app.user.CreateRequest,
-    ) -> http_cqrs.app.user.UserResponse fails { http_cqrs.app.user.ApiError }
+    ) -> http_cqrs.app.user.Response fails { http_cqrs.app.user.ApiError }
 
     @http.post(path: "/v1/recipes", status: 201)
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn create_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         body: http_cqrs.app.recipe.CreateRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError }
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError }
 
     @http.get(path: "/v1/recipes")
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.query_params(page_size, page_token)
     fn list_recipes(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         page_size: Option<u64>,
         page_token: Option<str>,
     ) -> http_cqrs.app.recipe.ListPage fails { http_cqrs.app.recipe.ApiError }
 
     @http.get(path: "/v1/recipes/{id}")
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     fn get_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
-    ) -> http_cqrs.app.recipe.RecipeView fails { http_cqrs.app.recipe.ApiError }
+    ) -> http_cqrs.app.recipe.View fails { http_cqrs.app.recipe.ApiError }
 
     @http.put(path: "/v1/recipes/{id}")
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn update_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.UpdateRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError }
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError }
 
     @http.patch(path: "/v1/recipes/{id}/visibility")
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn change_visibility(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.ChangeVisibilityRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError }
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError }
 
     @http.post(path: "/v1/recipes/{id}/shares", status: 204)
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn share_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.ShareRequest,
     ) fails { http_cqrs.app.recipe.ApiError }
 
     @http.delete(path: "/v1/recipes/{id}/shares/{target_user_id}", status: 204)
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     fn unshare_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         target_user_id: str,
     ) fails { http_cqrs.app.recipe.ApiError }
 
     @http.post(path: "/v1/recipes/{id}/transfer-ownership", status: 204)
-    @http.headers(actor_id: "X-User-Id")
+    @http.headers(user_info: "X-Endpoint-API-UserInfo")
     @http.body(body)
     fn transfer_ownership(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.TransferRequest,
     ) fails { http_cqrs.app.recipe.ApiError }
@@ -89,87 +89,98 @@ pub layer Api.Live: Api needs {
     http_cqrs.authz.TupleStorage,
     http_cqrs.app.Clock,
     http_cqrs.app.IdGen,
+    http_cqrs.app.Logger,
 } {
     fn health() -> http_cqrs.health.Status fails { http_cqrs.health.Unavailable } {
         http_cqrs.health.check()?
     }
 
     fn create_user(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         body: http_cqrs.app.user.CreateRequest,
-    ) -> http_cqrs.app.user.UserResponse fails { http_cqrs.app.user.ApiError } {
-        http_cqrs.app.user.handle_create(actor_id, body)?
+    ) -> http_cqrs.app.user.Response fails { http_cqrs.app.user.ApiError } {
+        http_cqrs.app.user.handle_create(user_info, body)?
     }
 
     fn create_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         body: http_cqrs.app.recipe.CreateRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_create(actor_id, body)?
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError } {
+        http_cqrs.app.recipe.handle_create(user_info, body)?
     }
 
     fn list_recipes(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         page_size: Option<u64>,
         page_token: Option<str>,
     ) -> http_cqrs.app.recipe.ListPage fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_list(actor_id, page_size, page_token)?
+        http_cqrs.app.recipe.handle_list(user_info, page_size, page_token)?
     }
 
     fn get_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
-    ) -> http_cqrs.app.recipe.RecipeView fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_get(actor_id, id)?
+    ) -> http_cqrs.app.recipe.View fails { http_cqrs.app.recipe.ApiError } {
+        http_cqrs.app.recipe.handle_get(user_info, id)?
     }
 
     fn update_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.UpdateRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_update(actor_id, id, body)?
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError } {
+        http_cqrs.app.recipe.handle_update(user_info, id, body)?
     }
 
     fn change_visibility(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.ChangeVisibilityRequest,
-    ) -> http_cqrs.app.recipe.RecipeResponse fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_change_visibility(actor_id, id, body)?
+    ) -> http_cqrs.app.recipe.Response fails { http_cqrs.app.recipe.ApiError } {
+        http_cqrs.app.recipe.handle_change_visibility(user_info, id, body)?
     }
 
     fn share_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.ShareRequest,
     ) fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_share(actor_id, id, body)?
+        http_cqrs.app.recipe.handle_share(user_info, id, body)?
     }
 
     fn unshare_recipe(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         target_user_id: str,
     ) fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_unshare(actor_id, id, target_user_id)?
+        http_cqrs.app.recipe.handle_unshare(user_info, id, target_user_id)?
     }
 
     fn transfer_ownership(
-        actor_id: Option<str>,
+        user_info: Option<str>,
         id: str,
         body: http_cqrs.app.recipe.TransferRequest,
     ) fails { http_cqrs.app.recipe.ApiError } {
-        http_cqrs.app.recipe.handle_transfer_ownership(actor_id, id, body)?
+        http_cqrs.app.recipe.handle_transfer_ownership(user_info, id, body)?
     }
 }
+
+priv const DEFAULT_PORT: u16 = 8080
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     provide { std.sys.Host } {
         let db_path = std.sys.Env.var("DB_PATH") ?? "app.db"
         let port: u16 = match std.sys.Env.var("PORT") {
-            .Some(raw) => (std.num.parse_u64(raw) ?? 8080).to_u16()
-            .None => 8080
+            .Some(raw) => {
+                let parsed = std.num.parse_u64(raw) ?? 0
+                if parsed == 0 || parsed > 65535 {
+                    std.sys.Stdio.eprintln("invalid PORT '$raw', falling back to $DEFAULT_PORT")
+                    DEFAULT_PORT
+                } else {
+                    parsed.to_u16()
+                }
+            }
+            .None => DEFAULT_PORT
         }
         provide {
             sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
@@ -178,11 +189,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
             http_cqrs.db.Tuples,
             http_cqrs.app.Clock.Live,
             http_cqrs.app.IdGen.Live,
+            http_cqrs.app.Logger.Live,
             Api.Live,
             Api.Http.App,
         } {
             http_cqrs.db.migrate()?
-            std.sys.Stdio.eprintln("http-cqrs-blood listening on http://127.0.0.1:$port (db: $db_path)")
+            std.sys.Stdio.eprintln("http-cqrs-blood listening on port $port (db: $db_path)")
             http.serve(port)?
         }
     }
