@@ -15,7 +15,11 @@ pub struct Unauthenticated {}
 pub fn UserInfo.decode(header: str) -> UserInfo fails { Unauthenticated } {
     let raw = std.bytes.of_str(header.trim())
     let decoded = std.enc.base64_decode_vec(raw.view_of(), .UrlNoPad) catch {
-        std.Malformed { .. } => fail Unauthenticated {}
+        std.Malformed { .. } => {
+            std.enc.base64_decode_vec(raw.view_of(), .Url) catch {
+                std.Malformed { .. } => fail Unauthenticated {}
+            }
+        }
     }
     let json = std.text.from_utf8(decoded) catch {
         std.Malformed { .. } => fail Unauthenticated {}
@@ -47,6 +51,13 @@ test "authenticate extracts sub from base64url JSON" {
     let info = UserInfo { sub: "  alice  " }
     let header = info.encode()
     assert authenticate(.Some(header))? == "alice"
+}
+
+test "authenticate accepts padded base64url and ignores unknown JWT claims" {
+    let payload = "{\"sub\":\"alice\",\"iss\":\"https://issuer.example\",\"exp\":1700000000}"
+    let raw = std.bytes.of_str(payload)
+    let padded = std.enc.base64_str(raw.view_of(), .Url)
+    assert authenticate(.Some(padded))? == "alice"
 }
 
 test "authenticate rejects missing, malformed, and empty-sub headers" {

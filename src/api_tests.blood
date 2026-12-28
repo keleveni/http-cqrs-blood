@@ -9,7 +9,7 @@ priv fn expect_status<T>(res: Result<T, http.ClientError>, want: u16) -> bool {
 
 // Builds the gateway header value (`X-Endpoint-API-UserInfo`) for `sub`.
 priv fn as_user(sub: str) -> Option<str> {
-    let info = http_cqrs.identity.UserInfo { sub: sub }
+    let info = http_cqrs.identity.UserInfo { sub: sub.clone() }
     .Some(info.encode())
 }
 
