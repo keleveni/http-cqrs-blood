@@ -42,28 +42,38 @@ priv fn has_bit(mask: u8, u: u8) -> bool {
     (mask & bit(u)) != 0
 }
 
-priv fn model_can_edit(s: RebacState, u: u8) -> bool {
-    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Edit)
-    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Edit)
-    is_owner || is_editor
+priv fn holds(s: RebacState, rel: Relation, u: u8) -> bool {
+    match rel {
+        .Owner => has_bit(s.owners, u)
+        .Editor => has_bit(s.editors, u)
+    }
 }
 
-priv fn model_can_share(s: RebacState, u: u8) -> bool {
-    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Share)
-    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Share)
-    is_owner || is_editor
+// Same algorithm as the runtime `check()`: the user has `perm` when they hold
+// any of `perm.required_relations()`. The model therefore exercises the
+// production permission table instead of a parallel definition.
+priv fn model_check(s: RebacState, perm: Permission, u: u8) -> bool {
+    for rel in perm.required_relations() {
+        if holds(s, rel, u) {
+            return true
+        }
+    }
+    false
 }
 
-priv fn model_can_manage(s: RebacState, u: u8) -> bool {
-    let is_owner = has_bit(s.owners, u) && Relation.Owner.grants(.Manage)
-    let is_editor = has_bit(s.editors, u) && Relation.Editor.grants(.Manage)
-    is_owner || is_editor
-}
+priv fn model_can_edit(s: RebacState, u: u8) -> bool { model_check(s, .Edit, u) }
 
-// Mirrors the 2-stage view rule in README:
-// public OR user has edit permission (owner / editor).
+priv fn model_can_share(s: RebacState, u: u8) -> bool { model_check(s, .Share, u) }
+
+priv fn model_can_manage(s: RebacState, u: u8) -> bool { model_check(s, .Manage, u) }
+
+// Same view rule as the Query layer (`http_cqrs.authz.viewable`).
 priv fn model_can_view(s: RebacState, u: u8) -> bool {
-    s.is_public || model_can_edit(s, u)
+    viewable(s.is_public, model_can_edit(s, u))
+}
+
+priv fn exactly_one_bit(mask: u8) -> bool {
+    mask == bit(0) || mask == bit(1) || mask == bit(2)
 }
 
 impl verify.Model<RebacState, RebacAction> for RebacModel {
@@ -127,18 +137,34 @@ impl verify.Model<RebacState, RebacAction> for RebacModel {
     }
 
     fn check(_m: RebacModel, s: RebacState, mut _broken: Vec<verify.FailureId>) {
-        // Invariant 1: Every recipe always has at least one owner.
-        assert s.owners != 0
+        // Invariant 1: Every recipe always has exactly one owner.
+        assert exactly_one_bit(s.owners)
 
-        // Invariant 2: A private recipe is never viewable by anyone other than owner/editor.
-        if !s.is_public {
-            for u in 0u8..NUM_USERS {
-                let authorized = has_bit(s.owners, u) || has_bit(s.editors, u)
-                assert model_can_view(s, u) == authorized
+        for u in 0u8..NUM_USERS {
+            // Ground truth is taken from the raw relation bits, not from the
+            // permission table, so these assertions check `required_relations`
+            // and `viewable` rather than restating them.
+            let is_owner = has_bit(s.owners, u)
+            let is_editor = has_bit(s.editors, u)
+
+            // Invariant 2: A private recipe is viewable exactly by owner/editor;
+            // a public recipe is viewable by everyone.
+            if s.is_public {
+                assert model_can_view(s, u)
+            } else {
+                assert model_can_view(s, u) == (is_owner || is_editor)
             }
+
+            // Invariant 3: edit = owner or editor; share / manage = owner only.
+            assert model_can_edit(s, u) == (is_owner || is_editor)
+            assert model_can_share(s, u) == is_owner
+            assert model_can_manage(s, u) == is_owner
+
+            // Invariant 4: the owner never also holds a redundant editor relation.
+            assert !(is_owner && is_editor)
         }
 
-        // Invariant 3: Right after TransferOwnership, former owner is editor (no manage/share),
+        // Invariant 5: Right after TransferOwnership, former owner is editor (no manage/share),
         // and new owner has manage & share.
         if s.last_transfer is .Moved { from, to } {
             assert has_bit(s.editors, from)

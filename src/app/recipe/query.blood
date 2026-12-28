@@ -4,7 +4,7 @@ pub const DEFAULT_PAGE_SIZE: u64 = 20
 pub const MAX_PAGE_SIZE: u64 = 100
 
 @derive(Eq, Show, sql.Row, std.Json)
-pub struct RecipeView {
+pub struct View {
     pub id: str
     pub user_id: str
     pub author_name: str
@@ -17,33 +17,25 @@ pub struct RecipeView {
 
 @derive(Eq, Show, std.Json)
 pub struct ListPage {
-    pub items: Vec<RecipeView>
+    pub items: Vec<View>
     pub next_page_token: Option<str>
 }
 
 @derive(Copy, Eq, Show)
-pub struct InvalidPageSize {
+pub struct ListPage.InvalidSize {
     pub value: u64
-}
-
-priv fn placeholders(count: u64) -> str {
-    let parts: Vec<str> = []
-    for _ in 0..count {
-        parts.push("?")
-    }
-    std.text.join(parts, ", ")
 }
 
 pub fn get(
     actor_id: str,
     recipe_id: str,
-) -> RecipeView needs { sql.Db, http_cqrs.authz.TupleStorage } fails {
+) -> View needs { sql.Db, http_cqrs.authz.TupleStorage } fails {
     Recipe.NotFound,
     Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
     let params: Vec<sql.Val> = [.Text(recipe_id.clone())]
-    let row_opt = sql.query_opt<RecipeView>(
+    let row_opt = sql.query_opt<View>(
         """
 SELECT r.id, r.user_id, u.name AS author_name, r.title, r.description, r.visibility, r.created_at, r.updated_at
 FROM recipes r
@@ -57,7 +49,8 @@ WHERE r.id = ?
     let .Some(row) = row_opt else {
         fail Recipe.NotFound {}
     }
-    if row.visibility != "public" && !http_cqrs.authz.can_edit(row.id, actor_id)? {
+    let can_edit = http_cqrs.authz.can_edit(row.id, actor_id)?
+    if !http_cqrs.authz.viewable(row.visibility == Visibility.Public.to_str(), can_edit) {
         fail Recipe.NotFound {}
     }
     row
@@ -68,7 +61,7 @@ pub fn list(
     page_size: u64,
     page_token: Option<str>,
 ) -> ListPage needs { sql.Db, http_cqrs.authz.TupleStorage } fails {
-    InvalidPageSize,
+    ListPage.InvalidSize,
     http_cqrs.cursor.Error,
     Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
@@ -76,7 +69,7 @@ pub fn list(
     let limit = if page_size == 0 {
         DEFAULT_PAGE_SIZE
     } else if page_size > MAX_PAGE_SIZE {
-        fail InvalidPageSize { value: page_size }
+        fail ListPage.InvalidSize { value: page_size }
     } else {
         page_size
     }
@@ -92,11 +85,10 @@ pub fn list(
     let visibility_sql = if editable_ids.is_empty() {
         "r.visibility = 'public'"
     } else {
-        for id in editable_ids {
-            params.push(.Text(id.clone()))
-        }
-        let ph = placeholders(editable_ids.len())
-        "(r.visibility = 'public' OR r.id IN ($ph))"
+        // Pass the IDs as one JSON array parameter so the query never hits
+        // SQLite's bound-variable limit, however many recipes the user can edit.
+        params.push(.Text(std.json.encode(editable_ids)))
+        "(r.visibility = 'public' OR r.id IN (SELECT value FROM json_each(?)))"
     }
 
     let cursor_sql = if decoded_cursor is .Some(c) {
@@ -120,12 +112,12 @@ ORDER BY r.created_at DESC, r.id DESC
 LIMIT ?
 """
 
-    let rows = sql.query_as<RecipeView>(query, params.view_of()) catch {
+    let rows = sql.query_as<View>(query, params.view_of()) catch {
         e => fail Storage.Error { message: "$e" }
     }
 
     if rows.len() > limit {
-        let items: Vec<RecipeView> = []
+        let items: Vec<View> = []
         for i in 0..limit {
             items.push(rows[i].clone())
         }

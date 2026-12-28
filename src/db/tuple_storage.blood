@@ -5,22 +5,6 @@ priv struct ObjectIdRow {
     object_id: str
 }
 
-priv fn placeholders(count: u64) -> str {
-    let parts: Vec<str> = []
-    for _ in 0..count {
-        parts.push("?")
-    }
-    std.text.join(parts, ", ")
-}
-
-priv fn tx_exec(tx: sql.Tx, query: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    let out = sql.Db.run(.In(tx.id()), .Exec, query, params, 0)?
-    match out {
-        .Exec(n) => n
-        _ => 0
-    }
-}
-
 pub layer Tuples: http_cqrs.authz.TupleStorage needs { sql.Db } {
     fn has_relation(key: http_cqrs.authz.Tuple.Key) -> bool fails { http_cqrs.authz.TupleStorage.Error } {
         let params: Vec<sql.Val> = [

@@ -7,7 +7,7 @@ pub struct CreateRequest {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct UserResponse {
+pub struct Response {
     pub id: str
     pub name: str
     pub email: str
@@ -34,22 +34,23 @@ impl http.Status for ApiError {
     }
 }
 
-priv fn require_actor(actor_id: Option<str>) -> str fails { ApiError } {
-    let .Some(id) = actor_id else {
-        fail .Unauthorized
+priv fn require_actor(user_info: Option<str>) -> str fails { ApiError } {
+    http_cqrs.identity.authenticate(user_info) catch {
+        http_cqrs.identity.Unauthenticated {} => fail .Unauthorized
     }
-    let trimmed = id.trim()
-    if trimmed.is_empty() {
-        fail .Unauthorized
-    }
-    trimmed
+}
+
+// Logs the internal detail and returns a generic 500 for the client.
+priv fn internal(op: str, message: str) -> ApiError needs { http_cqrs.app.Logger } {
+    http_cqrs.app.Logger.error("user.$op: $message")
+    .Internal
 }
 
 pub fn handle_create(
-    actor_id: Option<str>,
+    user_info: Option<str>,
     body: CreateRequest,
-) -> UserResponse needs { Storage, http_cqrs.app.Clock } fails { ApiError } {
-    let sub = require_actor(actor_id)?
+) -> Response needs { Storage, http_cqrs.app.Clock, http_cqrs.app.Logger } fails { ApiError } {
+    let sub = require_actor(user_info)?
     let draft = User.Draft { name: body.name.clone(), email: body.email.clone() }
     let user = create(sub, draft) catch {
         User.Invalid.EmptyId => fail .BadRequest { message: "empty user id" }
@@ -59,9 +60,9 @@ pub fn handle_create(
         User.Invalid.InvalidEmail => fail .BadRequest { message: "invalid email format" }
         User.AlreadyExists.DuplicateId => fail .Conflict { message: "user already exists" }
         User.AlreadyExists.DuplicateEmail => fail .Conflict { message: "email already registered" }
-        Storage.Error { .. } => fail .Internal
+        Storage.Error { message } => fail internal("create", message)
     }
-    UserResponse {
+    Response {
         id: user.id.clone(),
         name: user.name.clone(),
         email: user.email.clone(),

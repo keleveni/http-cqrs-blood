@@ -67,12 +67,17 @@ pub fn Relation.grants(rel: Relation, perm: Permission) -> bool {
     }
 }
 
+// Derived from `Relation.grants` so that the relation hierarchy has a single source of truth
+// shared by the runtime checker and the model checker.
 pub fn Permission.required_relations(perm: Permission) -> Vec<Relation> {
-    match perm {
-        .Edit => [.Owner, .Editor]
-        .Share => [.Owner]
-        .Manage => [.Owner]
-    }
+    let all: Vec<Relation> = [.Owner, .Editor]
+    [r for r in all if r.grants(perm)]
+}
+
+// View rule shared by the Query layer and the model checker:
+// a recipe is viewable when it is public or the user has `edit` permission.
+pub fn viewable(is_public: bool, can_edit: bool) -> bool {
+    is_public || can_edit
 }
 
 @derive(Eq, Show)
@@ -112,6 +117,12 @@ test "relation hierarchy: owner implies editor" {
     assert Relation.Editor.grants(.Edit)
     assert !Relation.Editor.grants(.Share)
     assert !Relation.Editor.grants(.Manage)
+}
+
+test "required_relations is derived from grants" {
+    assert Permission.Edit.required_relations() == [.Owner, .Editor]
+    assert Permission.Share.required_relations() == [.Owner]
+    assert Permission.Manage.required_relations() == [.Owner]
 }
 
 test "relation and object_type from_str and to_str" {

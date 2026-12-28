@@ -12,8 +12,11 @@ priv struct RecipeRow {
 }
 
 pub layer Recipes: http_cqrs.app.recipe.Storage needs { sql.Db } {
-    fn create(recipe: http_cqrs.app.recipe.Recipe) fails { http_cqrs.app.recipe.Storage.Error } {
-        let params: Vec<sql.Val> = [
+    fn create(
+        recipe: http_cqrs.app.recipe.Recipe,
+        owner: http_cqrs.authz.Tuple,
+    ) fails { http_cqrs.app.recipe.Storage.Error } {
+        let recipe_params: Vec<sql.Val> = [
             .Text(recipe.id.clone()),
             .Text(recipe.user_id.clone()),
             .Text(recipe.title.clone()),
@@ -22,10 +25,28 @@ pub layer Recipes: http_cqrs.app.recipe.Storage needs { sql.Db } {
             .Text(recipe.created_at.clone()),
             .Text(recipe.updated_at.clone()),
         ]
-        let _ = sql.exec(
-            "INSERT INTO recipes (id, user_id, title, description, visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params.view_of(),
-        ) catch {
+        let owner_params: Vec<sql.Val> = [
+            .Text(owner.id.clone()),
+            .Text(owner.object_type.to_str()),
+            .Text(owner.object_id.clone()),
+            .Text(owner.relation.to_str()),
+            .Text(owner.user_id.clone()),
+            .Text(owner.created_at.clone()),
+        ]
+        // Recipe row and owner tuple commit together, so a recipe without an owner
+        // is never persisted.
+        sql.tx_write { mut tx =>
+            let _ = tx_exec(
+                tx,
+                "INSERT INTO recipes (id, user_id, title, description, visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                recipe_params.view_of(),
+            )?
+            let _ = tx_exec(
+                tx,
+                "INSERT INTO relation_tuples (id, object_type, object_id, relation, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                owner_params.view_of(),
+            )?
+        } catch {
             e => fail http_cqrs.app.recipe.Storage.Error { message: "$e" }
         }
     }

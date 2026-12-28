@@ -8,6 +8,21 @@ pub service IdGen {
     fn next_id() -> str
 }
 
+// Sink for internal error details that must not reach API clients.
+pub service Logger {
+    fn error(message: str)
+}
+
+pub layer Logger.Live: Logger needs { std.sys.Stdio } {
+    fn error(message: str) {
+        std.sys.Stdio.eprintln("ERROR $message")
+    }
+}
+
+pub layer Logger.Discard: Logger {
+    fn error(_message: str) {}
+}
+
 pub layer Clock.Live: Clock needs { std.sys.Clock } {
     fn now_rfc3339() -> str {
         std.time.format_rfc3339(std.sys.Clock.wall())

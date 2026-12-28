@@ -6,6 +6,9 @@ pub enum User.AlreadyExists {
     DuplicateEmail
 }
 
+@derive(Copy, Eq, Show)
+pub struct User.NotFound {}
+
 @derive(Eq, Show)
 pub struct Storage.Error {
     pub message: str

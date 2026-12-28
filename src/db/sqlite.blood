@@ -1,5 +1,6 @@
 namespace http_cqrs.db
 
+// Single source of truth for the SQLite schema (applied by `migrate`).
 pub const SCHEMA_SQL: str = """
 PRAGMA foreign_keys = ON;
 
@@ -41,6 +42,28 @@ CREATE INDEX IF NOT EXISTS idx_tuples_subject
 @derive(sql.Row)
 priv struct PingRow {
     ok: i64
+}
+
+// Row for `SELECT 1 AS present ... LIMIT 1` existence checks.
+@derive(sql.Row)
+priv struct PresentRow {
+    present: i64
+}
+
+priv fn placeholders(count: u64) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count {
+        parts.push("?")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn tx_exec(tx: sql.Tx, query: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let out = sql.Db.run(.In(tx.id()), .Exec, query, params, 0)?
+    match out {
+        .Exec(n) => n
+        _ => 0
+    }
 }
 
 pub fn migrate() needs { sql.Db } fails { sql.Error } {

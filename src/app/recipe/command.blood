@@ -4,17 +4,22 @@ namespace http_cqrs.app.recipe
 pub struct Recipe.NotFound {}
 
 @derive(Copy, Eq, Show)
-pub struct Forbidden {}
+pub struct Recipe.Forbidden {}
 
 @derive(Copy, Eq, Show)
-pub struct TargetUserNotFound {}
-
-@derive(Copy, Eq, Show)
-pub enum ShareError {
+pub enum Recipe.ShareError {
     AlreadyShared
     CannotShareWithOwner
+}
+
+@derive(Copy, Eq, Show)
+pub enum Recipe.UnshareError {
     CannotUnshareOwner
     ShareNotFound
+}
+
+@derive(Copy, Eq, Show)
+pub enum Recipe.TransferError {
     CannotTransferToSelf
 }
 
@@ -24,9 +29,30 @@ pub struct Storage.Error {
 }
 
 pub service Storage {
-    fn create(recipe: Recipe) fails { Storage.Error }
+    // Persists the recipe together with its owner tuple atomically, so a recipe
+    // without an owner can never be observed.
+    fn create(recipe: Recipe, owner: http_cqrs.authz.Tuple) fails { Storage.Error }
     fn find(id: str) -> Recipe fails { Recipe.NotFound, Storage.Error }
     fn update(recipe: Recipe) fails { Recipe.NotFound, Storage.Error }
+}
+
+// Loads a recipe the actor is allowed to see. A private recipe the actor cannot
+// view is reported as `Recipe.NotFound` so its existence is not revealed
+// (same masking rule as `GetRecipe`).
+priv fn load_visible(
+    actor_id: str,
+    recipe_id: str,
+) -> Recipe needs { Storage, http_cqrs.authz.TupleStorage } fails {
+    Recipe.NotFound,
+    Storage.Error,
+    http_cqrs.authz.TupleStorage.Error,
+} {
+    let recipe = Storage.find(recipe_id)?
+    let can_edit = http_cqrs.authz.can_edit(recipe.id, actor_id)?
+    if !http_cqrs.authz.viewable(recipe.is_public(), can_edit) {
+        fail Recipe.NotFound {}
+    }
+    recipe
 }
 
 pub fn create(
@@ -34,19 +60,21 @@ pub fn create(
     draft: Recipe.Draft,
 ) -> Recipe needs {
     Storage,
-    http_cqrs.authz.TupleStorage,
+    http_cqrs.app.user.Storage,
     http_cqrs.app.Clock,
     http_cqrs.app.IdGen,
 } fails {
     Recipe.Invalid,
+    http_cqrs.app.user.User.NotFound,
     Storage.Error,
-    http_cqrs.authz.TupleStorage.Error,
+    http_cqrs.app.user.Storage.Error,
 } {
     let now = http_cqrs.app.Clock.now_rfc3339()
     let recipe_id = http_cqrs.app.IdGen.next_id()
     let recipe = Recipe.new(recipe_id, actor_id, draft, now)?
-    Storage.create(recipe)?
-
+    if !http_cqrs.app.user.Storage.exists(recipe.user_id)? {
+        fail http_cqrs.app.user.User.NotFound {}
+    }
     let owner_tuple = http_cqrs.authz.Tuple {
         id: http_cqrs.app.IdGen.next_id(),
         object_type: .Recipe,
@@ -55,14 +83,7 @@ pub fn create(
         user_id: recipe.user_id.clone(),
         created_at: now,
     }
-    http_cqrs.authz.TupleStorage.insert(owner_tuple) catch {
-        http_cqrs.authz.Tuple.AlreadyExists {} => {
-            fail http_cqrs.authz.TupleStorage.Error { message: "duplicate owner tuple on create" }
-        }
-        http_cqrs.authz.TupleStorage.Error { message } => {
-            fail http_cqrs.authz.TupleStorage.Error { message: message }
-        }
-    }
+    Storage.create(recipe, owner_tuple)?
     recipe
 }
 
@@ -77,13 +98,13 @@ pub fn update(
 } fails {
     Recipe.Invalid,
     Recipe.NotFound,
-    Forbidden,
+    Recipe.Forbidden,
     Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
-    let recipe = Storage.find(recipe_id)?
+    let recipe = load_visible(actor_id, recipe_id)?
     if !http_cqrs.authz.can_edit(recipe.id, actor_id)? {
-        fail Forbidden {}
+        fail Recipe.Forbidden {}
     }
     let now = http_cqrs.app.Clock.now_rfc3339()
     recipe.edit(patch, now)?
@@ -101,13 +122,13 @@ pub fn change_visibility(
     http_cqrs.app.Clock,
 } fails {
     Recipe.NotFound,
-    Forbidden,
+    Recipe.Forbidden,
     Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
-    let recipe = Storage.find(recipe_id)?
+    let recipe = load_visible(actor_id, recipe_id)?
     if !http_cqrs.authz.can_manage(recipe.id, actor_id)? {
-        fail Forbidden {}
+        fail Recipe.Forbidden {}
     }
     let now = http_cqrs.app.Clock.now_rfc3339()
     recipe.change_visibility(visibility, now)
@@ -127,19 +148,19 @@ pub fn share(
     http_cqrs.app.IdGen,
 } fails {
     Recipe.NotFound,
-    Forbidden,
-    TargetUserNotFound,
-    ShareError,
+    Recipe.Forbidden,
+    Recipe.ShareError,
+    http_cqrs.app.user.User.NotFound,
     Storage.Error,
     http_cqrs.app.user.Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
-    let recipe = Storage.find(recipe_id)?
+    let recipe = load_visible(actor_id, recipe_id)?
     if !http_cqrs.authz.can_share(recipe.id, actor_id)? {
-        fail Forbidden {}
+        fail Recipe.Forbidden {}
     }
     if !http_cqrs.app.user.Storage.exists(target_user_id)? {
-        fail TargetUserNotFound {}
+        fail http_cqrs.app.user.User.NotFound {}
     }
     let owner_key = http_cqrs.authz.Tuple.Key {
         object_type: .Recipe,
@@ -148,7 +169,7 @@ pub fn share(
         user_id: target_user_id.clone(),
     }
     if http_cqrs.authz.TupleStorage.has_relation(owner_key)? {
-        fail ShareError.CannotShareWithOwner
+        fail Recipe.ShareError.CannotShareWithOwner
     }
     let now = http_cqrs.app.Clock.now_rfc3339()
     let tuple = http_cqrs.authz.Tuple {
@@ -160,7 +181,7 @@ pub fn share(
         created_at: now,
     }
     http_cqrs.authz.TupleStorage.insert(tuple) catch {
-        http_cqrs.authz.Tuple.AlreadyExists {} => fail ShareError.AlreadyShared
+        http_cqrs.authz.Tuple.AlreadyExists {} => fail Recipe.ShareError.AlreadyShared
         http_cqrs.authz.TupleStorage.Error { message } => fail http_cqrs.authz.TupleStorage.Error { message: message }
     }
 }
@@ -174,14 +195,14 @@ pub fn unshare(
     http_cqrs.authz.TupleStorage,
 } fails {
     Recipe.NotFound,
-    Forbidden,
-    ShareError,
+    Recipe.Forbidden,
+    Recipe.UnshareError,
     Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
-    let recipe = Storage.find(recipe_id)?
+    let recipe = load_visible(actor_id, recipe_id)?
     if !http_cqrs.authz.can_share(recipe.id, actor_id)? {
-        fail Forbidden {}
+        fail Recipe.Forbidden {}
     }
     let owner_key = http_cqrs.authz.Tuple.Key {
         object_type: .Recipe,
@@ -190,7 +211,7 @@ pub fn unshare(
         user_id: target_user_id.clone(),
     }
     if http_cqrs.authz.TupleStorage.has_relation(owner_key)? {
-        fail ShareError.CannotUnshareOwner
+        fail Recipe.UnshareError.CannotUnshareOwner
     }
     let editor_key = http_cqrs.authz.Tuple.Key {
         object_type: .Recipe,
@@ -199,7 +220,7 @@ pub fn unshare(
         user_id: target_user_id.clone(),
     }
     http_cqrs.authz.TupleStorage.delete(editor_key) catch {
-        http_cqrs.authz.Tuple.NotFound {} => fail ShareError.ShareNotFound
+        http_cqrs.authz.Tuple.NotFound {} => fail Recipe.UnshareError.ShareNotFound
         http_cqrs.authz.TupleStorage.Error { message } => fail http_cqrs.authz.TupleStorage.Error { message: message }
     }
 }
@@ -216,22 +237,22 @@ pub fn transfer_ownership(
     http_cqrs.app.IdGen,
 } fails {
     Recipe.NotFound,
-    Forbidden,
-    TargetUserNotFound,
-    ShareError,
+    Recipe.Forbidden,
+    Recipe.TransferError,
+    http_cqrs.app.user.User.NotFound,
     Storage.Error,
     http_cqrs.app.user.Storage.Error,
     http_cqrs.authz.TupleStorage.Error,
 } {
-    let recipe = Storage.find(recipe_id)?
+    let recipe = load_visible(actor_id, recipe_id)?
     if !http_cqrs.authz.can_manage(recipe.id, actor_id)? {
-        fail Forbidden {}
+        fail Recipe.Forbidden {}
     }
     if actor_id == target_user_id {
-        fail ShareError.CannotTransferToSelf
+        fail Recipe.TransferError.CannotTransferToSelf
     }
     if !http_cqrs.app.user.Storage.exists(target_user_id)? {
-        fail TargetUserNotFound {}
+        fail http_cqrs.app.user.User.NotFound {}
     }
     let now = http_cqrs.app.Clock.now_rfc3339()
     let req = http_cqrs.authz.TupleStorage.Transfer {
@@ -244,15 +265,21 @@ pub fn transfer_ownership(
         now: now,
     }
     http_cqrs.authz.TupleStorage.transfer_ownership(req) catch {
-        http_cqrs.authz.Tuple.NotFound {} => fail Forbidden {}
+        http_cqrs.authz.Tuple.NotFound {} => fail Recipe.Forbidden {}
         http_cqrs.authz.TupleStorage.Error { message } => fail http_cqrs.authz.TupleStorage.Error { message: message }
     }
 }
 
-pub layer Storage.Memory: Storage {
+// In-memory layer for use-case tests. The owner tuple is written first so a
+// failure leaves no recipe behind, mirroring the transactional SQLite layer.
+pub layer Storage.Memory: Storage needs { http_cqrs.authz.TupleStorage } {
     let store: Mutex<Vec<Recipe>> = Mutex.new([])
 
-    fn create(recipe: Recipe) fails { Storage.Error } {
+    fn create(recipe: Recipe, owner: http_cqrs.authz.Tuple) fails { Storage.Error } {
+        http_cqrs.authz.TupleStorage.insert(owner) catch {
+            http_cqrs.authz.Tuple.AlreadyExists {} => fail Storage.Error { message: "duplicate owner tuple on create" }
+            http_cqrs.authz.TupleStorage.Error { message } => fail Storage.Error { message: message }
+        }
         store.with { mut recipes =>
             recipes.push(recipe.clone())
         }
@@ -284,9 +311,9 @@ pub layer Storage.Memory: Storage {
 
 test "recipe command lifecycle: create, edit, visibility, share, unshare, transfer" {
     provide {
+        http_cqrs.authz.TupleStorage.Memory,
         Storage.Memory,
         http_cqrs.app.user.Storage.Memory,
-        http_cqrs.authz.TupleStorage.Memory,
         http_cqrs.app.Clock.Fixed("2026-01-01T00:00:00Z"),
         http_cqrs.app.IdGen.Sequential("id"),
     } {
@@ -307,14 +334,15 @@ test "recipe command lifecycle: create, edit, visibility, share, unshare, transf
         assert http_cqrs.authz.can_manage(r.id, "alice")?
         assert !http_cqrs.authz.can_edit(r.id, "bob")?
 
-        let bob_edit_before = try {
+        // Private recipe is masked as NotFound for outsiders.
+        let bob_edit_private = try {
             let _ = update("bob", r.id, Recipe.Patch { title: "Hacked", description: "No" })?
             "ok"
         } catch {
-            Forbidden {} => "forbidden"
+            Recipe.NotFound {} => "not_found"
             _ => ?
         }
-        assert bob_edit_before == "forbidden"
+        assert bob_edit_private == "not_found"
 
         share("alice", r.id, "bob")?
         assert http_cqrs.authz.can_edit(r.id, "bob")?
@@ -324,7 +352,7 @@ test "recipe command lifecycle: create, edit, visibility, share, unshare, transf
             share("alice", r.id, "bob")?
             "ok"
         } catch {
-            ShareError.AlreadyShared => "already_shared"
+            Recipe.ShareError.AlreadyShared => "already_shared"
             _ => ?
         }
         assert dup_share == "already_shared"
@@ -340,7 +368,7 @@ test "recipe command lifecycle: create, edit, visibility, share, unshare, transf
             let _ = change_visibility("bob", r.id, .Public)?
             "ok"
         } catch {
-            Forbidden {} => "forbidden"
+            Recipe.Forbidden {} => "forbidden"
             _ => ?
         }
         assert bob_vis == "forbidden"
@@ -352,7 +380,7 @@ test "recipe command lifecycle: create, edit, visibility, share, unshare, transf
             unshare("alice", r.id, "alice")?
             "ok"
         } catch {
-            ShareError.CannotUnshareOwner => "cannot_unshare_owner"
+            Recipe.UnshareError.CannotUnshareOwner => "cannot_unshare_owner"
             _ => ?
         }
         assert unshare_owner == "cannot_unshare_owner"
@@ -360,11 +388,53 @@ test "recipe command lifecycle: create, edit, visibility, share, unshare, transf
         unshare("alice", r.id, "bob")?
         assert !http_cqrs.authz.can_edit(r.id, "bob")?
 
+        // Public recipe: outsiders can see it, so a missing permission is Forbidden.
+        let bob_edit_public = try {
+            let _ = update("bob", r.id, Recipe.Patch { title: "Hacked", description: "No" })?
+            "ok"
+        } catch {
+            Recipe.Forbidden {} => "forbidden"
+            _ => ?
+        }
+        assert bob_edit_public == "forbidden"
+
+        let self_transfer = try {
+            transfer_ownership("alice", r.id, "alice")?
+            "ok"
+        } catch {
+            Recipe.TransferError.CannotTransferToSelf => "self"
+            _ => ?
+        }
+        assert self_transfer == "self"
+
         transfer_ownership("alice", r.id, "bob")?
         assert http_cqrs.authz.can_manage(r.id, "bob")?
         assert http_cqrs.authz.can_share(r.id, "bob")?
         assert http_cqrs.authz.can_edit(r.id, "alice")?
         assert !http_cqrs.authz.can_manage(r.id, "alice")?
         assert !http_cqrs.authz.can_share(r.id, "alice")?
+    }
+}
+
+test "recipe create rejects unregistered author and leaves no owner tuple behind" {
+    provide {
+        http_cqrs.authz.TupleStorage.Memory,
+        Storage.Memory,
+        http_cqrs.app.user.Storage.Memory,
+        http_cqrs.app.Clock.Fixed("2026-01-01T00:00:00Z"),
+        http_cqrs.app.IdGen.Sequential("id"),
+    } {
+        let res = try {
+            let _ = create(
+                "ghost",
+                Recipe.Draft { title: "Phantom", description: "", visibility: .Public },
+            )?
+            "ok"
+        } catch {
+            http_cqrs.app.user.User.NotFound {} => "user_not_found"
+            _ => ?
+        }
+        assert res == "user_not_found"
+        assert http_cqrs.authz.editable_recipe_ids("ghost")?.is_empty()
     }
 }

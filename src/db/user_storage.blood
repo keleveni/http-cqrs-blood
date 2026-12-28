@@ -1,10 +1,5 @@
 namespace http_cqrs.db
 
-@derive(sql.Row)
-priv struct PresentRow {
-    present: i64
-}
-
 pub layer Users: http_cqrs.app.user.Storage needs { sql.Db } {
     fn create(
         user: http_cqrs.app.user.User,
