@@ -1,0 +1,2 @@
+# Blood は GitHub Linguist 未登録のため、構文が近い Rust としてハイライトする
+*.blood linguist-language=Rust
